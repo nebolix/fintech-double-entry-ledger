@@ -1,0 +1,109 @@
+"""Ledger schema.
+
+There is intentionally NO balance column anywhere. A balance is always derived:
+    balance(account) = SUM(CREDIT amounts) - SUM(DEBIT amounts)
+"""
+
+import enum
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Identity,
+    Index,
+    String,
+    event,
+    func,
+)
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.engine import Connection
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from src.models.ddl import CREATE_STATEMENTS
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class AccountKind(enum.StrEnum):
+    # Customer wallet: may never go below zero.
+    WALLET = "WALLET"
+    # Internal/system account (funding source, fees, ...): may go negative.
+    SYSTEM = "SYSTEM"
+
+
+class Direction(enum.StrEnum):
+    DEBIT = "DEBIT"
+    CREDIT = "CREDIT"
+
+
+class Account(Base):
+    __tablename__ = "accounts"
+    __table_args__ = (
+        CheckConstraint("currency ~ '^[A-Z]{3}$'", name="ck_accounts_currency_iso4217"),
+        CheckConstraint("kind IN ('WALLET', 'SYSTEM')", name="ck_accounts_kind"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(255))
+    currency: Mapped[str] = mapped_column(String(3))
+    kind: Mapped[str] = mapped_column(String(16), default=AccountKind.WALLET.value)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    @property
+    def allow_negative(self) -> bool:
+        return self.kind == AccountKind.SYSTEM.value
+
+
+class JournalEntry(Base):
+    __tablename__ = "journal_entries"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    description: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class LedgerLine(Base):
+    __tablename__ = "ledger_lines"
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="ck_ledger_lines_amount_positive"),
+        CheckConstraint("direction IN ('DEBIT', 'CREDIT')", name="ck_ledger_lines_direction"),
+        CheckConstraint("currency ~ '^[A-Z]{3}$'", name="ck_ledger_lines_currency_iso4217"),
+        Index("ix_ledger_lines_account_id", "account_id"),
+        Index("ix_ledger_lines_entry_id", "entry_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    entry_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("journal_entries.id"))
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
+    direction: Mapped[str] = mapped_column(String(6))
+    # Minor units (cents / tiyin). Never floats.
+    amount: Mapped[int] = mapped_column(BigInteger)
+    currency: Mapped[str] = mapped_column(String(3))
+
+
+class IdempotencyKey(Base):
+    __tablename__ = "idempotency_keys"
+
+    key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    request_hash: Mapped[str] = mapped_column(String(64))
+    response_body: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+@event.listens_for(Base.metadata, "after_create")
+def _install_ledger_triggers(target: Any, connection: Connection, **kw: Any) -> None:
+    for statement in CREATE_STATEMENTS:
+        connection.exec_driver_sql(statement)

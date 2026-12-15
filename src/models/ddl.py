@@ -1,0 +1,62 @@
+"""Raw PostgreSQL DDL enforcing ledger invariants at the database level.
+
+Shared by the SQLAlchemy metadata (tests) and the Alembic migration so both stay identical.
+"""
+
+CREATE_STATEMENTS: list[str] = [
+    # 1. Append-only: ledger rows can never be updated or deleted.
+    """
+    CREATE OR REPLACE FUNCTION ledger_forbid_mutation() RETURNS trigger AS $$
+    BEGIN
+        RAISE EXCEPTION USING
+            MESSAGE = 'append-only ledger: ' || TG_OP || ' on ' || TG_TABLE_NAME || ' is forbidden',
+            ERRCODE = 'integrity_constraint_violation';
+    END;
+    $$ LANGUAGE plpgsql
+    """,
+    """
+    CREATE TRIGGER journal_entries_append_only
+        BEFORE UPDATE OR DELETE ON journal_entries
+        FOR EACH ROW EXECUTE FUNCTION ledger_forbid_mutation()
+    """,
+    """
+    CREATE TRIGGER ledger_lines_append_only
+        BEFORE UPDATE OR DELETE ON ledger_lines
+        FOR EACH ROW EXECUTE FUNCTION ledger_forbid_mutation()
+    """,
+    # 2. Double entry: SUM(debits) == SUM(credits) per journal entry, checked at COMMIT.
+    """
+    CREATE OR REPLACE FUNCTION ledger_assert_entry_balanced() RETURNS trigger AS $$
+    DECLARE
+        total_debit BIGINT;
+        total_credit BIGINT;
+    BEGIN
+        SELECT COALESCE(SUM(amount) FILTER (WHERE direction = 'DEBIT'), 0),
+               COALESCE(SUM(amount) FILTER (WHERE direction = 'CREDIT'), 0)
+          INTO total_debit, total_credit
+          FROM ledger_lines
+         WHERE entry_id = NEW.entry_id;
+        IF total_debit <> total_credit THEN
+            RAISE EXCEPTION USING
+                MESSAGE = 'unbalanced journal entry: debits <> credits',
+                ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN NULL;
+    END;
+    $$ LANGUAGE plpgsql
+    """,
+    """
+    CREATE CONSTRAINT TRIGGER ledger_lines_entry_balanced
+        AFTER INSERT ON ledger_lines
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION ledger_assert_entry_balanced()
+    """,
+]
+
+DROP_STATEMENTS: list[str] = [
+    "DROP TRIGGER IF EXISTS ledger_lines_entry_balanced ON ledger_lines",
+    "DROP TRIGGER IF EXISTS ledger_lines_append_only ON ledger_lines",
+    "DROP TRIGGER IF EXISTS journal_entries_append_only ON journal_entries",
+    "DROP FUNCTION IF EXISTS ledger_assert_entry_balanced()",
+    "DROP FUNCTION IF EXISTS ledger_forbid_mutation()",
+]
