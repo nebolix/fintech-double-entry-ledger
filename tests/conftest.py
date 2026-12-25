@@ -51,7 +51,9 @@ def session_factory():  # type: ignore[no-untyped-def]
 async def make_account(
     client: httpx.AsyncClient, kind: str = "WALLET", currency: str = "USD", name: str = "acc"
 ) -> str:
-    r = await client.post("/api/v1/accounts", json={"name": name, "currency": currency, "kind": kind})
+    r = await client.post(
+        "/api/v1/accounts", json={"name": name, "currency": currency, "kind": kind}
+    )
     assert r.status_code == 201, r.text
     return str(r.json()["id"])
 
