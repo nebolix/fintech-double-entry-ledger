@@ -10,6 +10,12 @@ from src.services.ledger_service import ledger_totals
 from tests.conftest import balance, fund, make_account, transfer
 
 
+async def test_health_endpoint(client: httpx.AsyncClient) -> None:
+    r = await client.get("/health")
+    assert r.status_code == 200
+    assert r.json() == {"status": "ok"}
+
+
 async def test_transfer_moves_money_and_balances_are_derived(client: httpx.AsyncClient) -> None:
     alice = await make_account(client)
     bob = await make_account(client)
@@ -113,7 +119,10 @@ async def test_ledger_lines_are_immutable() -> None:
         async with session.begin():
             for acc in (acc1, acc2):
                 await session.execute(
-                    text("INSERT INTO accounts (id, name, currency, kind) VALUES (:i, 'x', 'USD', 'SYSTEM')"),
+                    text(
+                        "INSERT INTO accounts (id, name, currency, kind)"
+                        " VALUES (:i, 'x', 'USD', 'SYSTEM')"
+                    ),
                     {"i": acc},
                 )
             await session.execute(
@@ -122,7 +131,8 @@ async def test_ledger_lines_are_immutable() -> None:
             for acc, direction in ((acc1, "DEBIT"), (acc2, "CREDIT")):
                 await session.execute(
                     text(
-                        "INSERT INTO ledger_lines (entry_id, account_id, direction, amount, currency)"
+                        "INSERT INTO ledger_lines"
+                        " (entry_id, account_id, direction, amount, currency)"
                         " VALUES (:e, :a, :d, 50, 'USD')"
                     ),
                     {"e": entry, "a": acc, "d": direction},
@@ -145,7 +155,10 @@ async def test_database_rejects_unbalanced_entry() -> None:
         with pytest.raises(DBAPIError, match="unbalanced"):
             async with session.begin():
                 await session.execute(
-                    text("INSERT INTO accounts (id, name, currency, kind) VALUES (:i, 'x', 'USD', 'WALLET')"),
+                    text(
+                        "INSERT INTO accounts (id, name, currency, kind)"
+                        " VALUES (:i, 'x', 'USD', 'WALLET')"
+                    ),
                     {"i": acc},
                 )
                 await session.execute(
@@ -154,7 +167,8 @@ async def test_database_rejects_unbalanced_entry() -> None:
                 )
                 await session.execute(
                     text(
-                        "INSERT INTO ledger_lines (entry_id, account_id, direction, amount, currency)"
+                        "INSERT INTO ledger_lines"
+                        " (entry_id, account_id, direction, amount, currency)"
                         " VALUES (:e, :a, 'CREDIT', 100, 'USD')"
                     ),
                     {"e": entry, "a": acc},
@@ -164,8 +178,15 @@ async def test_database_rejects_unbalanced_entry() -> None:
 async def test_accounts_table_has_no_balance_column() -> None:
     async with SessionFactory() as session:
         cols = (
-            await session.execute(
-                text("SELECT column_name FROM information_schema.columns WHERE table_name='accounts'")
+            (
+                await session.execute(
+                    text(
+                        "SELECT column_name FROM information_schema.columns"
+                        " WHERE table_name='accounts'"
+                    )
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
     assert "balance" not in cols
