@@ -1,6 +1,6 @@
 # Double-Entry FinTech Ledger API
 
-[![CI](https://github.com/dtxdark/fintech-double-entry-ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/dtxdark/fintech-double-entry-ledger/actions)
+[![CI](https://github.com/nebolix/fintech-double-entry-ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/nebolix/fintech-double-entry-ledger/actions)
 
 A production-grade double-entry ledger built with **FastAPI, SQLAlchemy 2.0 (async), PostgreSQL 16, Alembic**.
 
