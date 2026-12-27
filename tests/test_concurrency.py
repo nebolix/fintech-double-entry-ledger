@@ -124,3 +124,76 @@ async def test_concurrent_reversal_and_spend_never_overdrafts(client: httpx.Asyn
     async with SessionFactory() as session:
         debits, credits = await ledger_totals(session)
     assert debits == credits
+
+
+async def test_concurrent_holds_never_exceed_available_balance(client: httpx.AsyncClient) -> None:
+    """25 concurrent holds of 100 against a 1000 wallet: exactly 10 succeed, 15 fail."""
+    alice = await make_account(client)
+    await fund(client, alice, 1_000)
+
+    responses = await asyncio.gather(
+        *(
+            client.post(
+                "/api/v1/holds",
+                json={"account_id": alice, "amount": 100, "currency": "USD"},
+                headers={"Idempotency-Key": str(uuid.uuid4())},
+            )
+            for _ in range(25)
+        )
+    )
+
+    ok = [r for r in responses if r.status_code == 201]
+    rejected = [r for r in responses if r.status_code == 422]
+    assert len(ok) == 10, [r.status_code for r in responses]
+    assert len(rejected) == 15
+    acct = (await client.get(f"/api/v1/accounts/{alice}")).json()
+    assert acct["balance"] == 1_000
+    assert acct["held_amount"] == 1_000
+    assert acct["available_balance"] == 0
+
+
+async def test_concurrent_capture_and_void_settle_hold_only_once(
+    client: httpx.AsyncClient,
+) -> None:
+    """10 captures racing 10 voids on one hold: exactly 1 settles, 19 return 409."""
+    alice = await make_account(client)
+    bob = await make_account(client)
+    await fund(client, alice, 1_000)
+
+    hold_r = await client.post(
+        "/api/v1/holds",
+        json={"account_id": alice, "amount": 600, "currency": "USD"},
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert hold_r.status_code == 201
+    hold_id = hold_r.json()["id"]
+
+    captures = [
+        client.post(
+            f"/api/v1/holds/{hold_id}/capture",
+            json={"to_account_id": bob},
+            headers={"Idempotency-Key": str(uuid.uuid4())},
+        )
+        for _ in range(10)
+    ]
+    voids = [
+        client.post(
+            f"/api/v1/holds/{hold_id}/void",
+            headers={"Idempotency-Key": str(uuid.uuid4())},
+        )
+        for _ in range(10)
+    ]
+    responses = await asyncio.gather(*captures, *voids)
+
+    statuses = [r.status_code for r in responses]
+    settled = [s for s in statuses if s in (200, 201)]
+    assert len(settled) == 1, statuses
+    assert statuses.count(409) == 19, statuses
+
+    acct_a = (await client.get(f"/api/v1/accounts/{alice}")).json()
+    bal_b = await balance(client, bob)
+    assert acct_a["held_amount"] == 0
+    assert acct_a["balance"] + bal_b == 1_000
+    async with SessionFactory() as session:
+        debits, credits = await ledger_totals(session)
+    assert debits == credits
