@@ -6,6 +6,7 @@ import httpx
 
 from src.core.database import SessionFactory
 from src.services.ledger_service import ledger_totals
+from src.services.outbox_service import dispatch_pending_events
 from tests.conftest import balance, fund, make_account, transfer
 
 
@@ -197,3 +198,42 @@ async def test_concurrent_capture_and_void_settle_hold_only_once(
     async with SessionFactory() as session:
         debits, credits = await ledger_totals(session)
     assert debits == credits
+
+
+async def test_concurrent_outbox_dispatch_never_double_delivers(
+    client: httpx.AsyncClient,
+) -> None:
+    """5 concurrent dispatch workers over 10 pending events: each event delivered exactly once."""
+    treasury = await make_account(client, kind="SYSTEM")
+    alice = await make_account(client)
+    for _ in range(10):
+        assert (await transfer(client, treasury, alice, 50)).status_code == 201
+
+    wh = await client.post(
+        "/api/v1/webhooks",
+        json={"url": "https://example.com/events", "event_types": ["transfer.posted"]},
+    )
+    assert wh.status_code == 201
+
+    delivered_ids: list[str] = []
+    lock = asyncio.Lock()
+
+    async def record_sender(url: str, headers: dict[str, str], body: bytes) -> int:
+        async with lock:
+            delivered_ids.append(headers["X-Ledger-Event-Id"])
+        await asyncio.sleep(0.01)
+        return 200
+
+    async def run_worker() -> int:
+        async with SessionFactory() as session:
+            summary = await dispatch_pending_events(session, batch_size=5, sender=record_sender)
+            return summary.delivered
+
+    counts = await asyncio.gather(*(run_worker() for _ in range(5)))
+    assert sum(counts) == 10
+    assert len(delivered_ids) == 10
+    assert len(set(delivered_ids)) == 10
+
+    pending = await client.get("/api/v1/events", params={"status": "PENDING"})
+    assert pending.status_code == 200
+    assert pending.json()["items"] == []

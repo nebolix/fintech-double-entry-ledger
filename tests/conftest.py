@@ -33,7 +33,8 @@ async def _clean() -> AsyncIterator[None]:
         # TRUNCATE bypasses the row-level append-only triggers (test housekeeping only).
         await conn.execute(
             text(
-                "TRUNCATE balance_checkpoints, holds, ledger_lines, journal_entries,"
+                "TRUNCATE outbox_events, webhook_endpoints, api_keys,"
+                " balance_checkpoints, holds, ledger_lines, journal_entries,"
                 " idempotency_keys, accounts CASCADE"
             )
         )
