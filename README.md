@@ -12,12 +12,16 @@ A production-grade double-entry ledger built with **FastAPI, SQLAlchemy 2.0 (asy
 | Double entry | Deferred constraint trigger enforces `SUM(debits) = SUM(credits)` per `(entry, currency)` at commit. |
 | No overdraft / no deadlock | `SELECT ... FOR UPDATE` on accounts ordered by id (reversals lock entry PK first); balance check under lock; retries on `40001`/`40P01`. |
 | Append-only reversals | Reversals append inverse entries linked by `reverses_entry_id`; partial unique index enforces at most one reversal per entry. |
+| Two-phase holds | Reserve funds without posting ledger lines (`available_balance = balance - held_amount`); full/partial capture settles atomically, void/expiry releases funds. |
+| Immutable checkpoints | Append-only `balance_checkpoints` accelerate balance reads (`latest_checkpoint + delta`) without mutable balance counters. |
+| Reconciliation & observability | Per-currency `/api/v1/ledger/trial-balance`, `X-Request-ID` + structured JSON access logs, zero-dependency Prometheus `/metrics`. |
 | Idempotent mutations | Mandatory `Idempotency-Key` scoped per operation; replay returns the original response, different payload returns `422`. |
 | No float bugs | `BIGINT` minor units + ISO 4217 currency code. |
 
 Design rationale: [ADR 0001](docs/adr/0001-append-only-ledger-over-mutable-balance.md),
 [ADR 0002](docs/adr/0002-pessimistic-locking-and-idempotency.md),
-[ADR 0003](docs/adr/0003-multi-leg-reversals-and-cursor-pagination.md).
+[ADR 0003](docs/adr/0003-multi-leg-reversals-and-cursor-pagination.md),
+[ADR 0004](docs/adr/0004-holds-checkpoints-and-observability.md).
 
 ## Run
 
@@ -47,12 +51,23 @@ curl -X POST localhost:8000/api/v1/journal-entries \
     {"account_id":"<fees>","direction":"CREDIT","amount":30}
   ]}'
 
-# append-only reversal and cursor-paginated statement
+# two-phase hold -> partial capture (or /void)
+curl -X POST localhost:8000/api/v1/holds \
+  -H 'content-type: application/json' -H 'Idempotency-Key: h100...' \
+  -d '{"account_id":"<alice>","amount":500,"currency":"USD","expires_in_seconds":3600}'
+curl -X POST localhost:8000/api/v1/holds/<hold_id>/capture \
+  -H 'content-type: application/json' -H 'Idempotency-Key: c100...' \
+  -d '{"to_account_id":"<bob>","amount":350}'
+
+# append-only reversal, checkpoints, statement, reconciliation & metrics
 curl -X POST localhost:8000/api/v1/journal-entries/<entry_id>/reverse \
   -H 'Idempotency-Key: c4b0...'
+curl -X POST localhost:8000/api/v1/accounts/<alice>/checkpoints
 curl "localhost:8000/api/v1/accounts/<alice>/entries?limit=50"
+curl localhost:8000/api/v1/ledger/trial-balance
+curl localhost:8000/metrics
 
-curl localhost:8000/api/v1/accounts/<alice>   # {"balance": 10000, ...}
+curl localhost:8000/api/v1/accounts/<alice>   # {"balance": ..., "held_amount": ..., "available_balance": ...}
 ```
 
 `amount` is an integer in minor units (`10000` = 100.00 USD).
@@ -60,18 +75,27 @@ curl localhost:8000/api/v1/accounts/<alice>   # {"balance": 10000, ...}
 | Endpoint | Description |
 |---|---|
 | `POST /api/v1/accounts` | Create account (`WALLET` or `SYSTEM`) |
-| `GET /api/v1/accounts/{id}` | Account with derived balance |
+| `GET /api/v1/accounts/{id}` | Account with derived `balance`, `held_amount`, `available_balance` |
 | `GET /api/v1/accounts/{id}/entries` | Keyset cursor-paginated account statement (`limit`, `cursor`) |
+| `POST /api/v1/accounts/{id}/checkpoints` | Append immutable balance checkpoint at latest ledger line |
+| `GET /api/v1/accounts/{id}/checkpoints` | List balance checkpoints (newest first) |
 | `POST /api/v1/transfers` | Two-leg transfer (requires `Idempotency-Key`) |
 | `POST /api/v1/journal-entries` | N-leg balanced journal entry (requires `Idempotency-Key`) |
 | `GET /api/v1/journal-entries/{id}` | Journal entry with lines and reversal link |
 | `POST /api/v1/journal-entries/{id}/reverse` | Append-only reversal (requires `Idempotency-Key`) |
+| `POST /api/v1/holds` | Place hold on available balance (requires `Idempotency-Key`) |
+| `GET /api/v1/holds/{id}` | Read hold state |
+| `POST /api/v1/holds/{id}/capture` | Full or partial capture into journal entry (requires `Idempotency-Key`) |
+| `POST /api/v1/holds/{id}/void` | Release active hold (requires `Idempotency-Key`) |
+| `GET /api/v1/ledger/trial-balance` | Per-currency reconciliation & active hold totals |
 | `GET /health` | Liveness + DB check |
+| `GET /metrics` | Prometheus text exposition metrics |
 
-Errors: `404 account_not_found | entry_not_found`, `409 entry_already_reversed`,
+Errors: `404 account_not_found | entry_not_found | hold_not_found`,
+`409 entry_already_reversed | hold_not_active | hold_expired`,
 `422 insufficient_funds | invalid_transfer | idempotency_key_reuse`.
 
-## Tests
+## Tests & Benchmark
 
 The suite needs PostgreSQL. With Docker:
 
@@ -85,17 +109,20 @@ Or locally (Python 3.12+, Postgres with a `ledger_test` database):
 pip install -e ".[dev]"
 pytest
 ruff check . && mypy
+python scripts/benchmark.py --accounts 10 --transfers 200 --concurrency 20
 ```
 
-`tests/test_concurrency.py` fires 30 concurrent debits at one account (exactly 10 may succeed),
+`tests/test_concurrency.py` covers 30 concurrent debits at one account (exactly 10 succeed),
 20 concurrent requests with one idempotency key (executes once), 60 opposing transfers
-(no deadlock, money conserved), 20 concurrent reversals of the same entry (exactly 1 succeeds,
-19 return `409`), and 10 reversals racing 10 full-balance spends (exactly 1 succeeds, no overdraft).
+(no deadlock, money conserved), 20 concurrent reversals of the same entry (exactly 1 succeeds),
+10 reversals racing 10 full-balance spends (no overdraft), 25 concurrent holds against one wallet
+(exactly 10 succeed), and 10 captures racing 10 voids on one hold (exactly 1 settles).
 
 ## Layout
 
 `src/api` routes, `src/services` business logic, `src/models` schema + DB triggers,
-`alembic/` migrations, `docs/adr` decisions.
+`src/core` config/DB/observability, `alembic/` migrations, `scripts/` benchmark,
+`docs/adr` decisions.
 
 ## License
 
