@@ -6,13 +6,15 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import get_settings
 from src.core.errors import (
+    AccountClosed,
+    AccountFrozen,
     AccountNotFound,
     EntryAlreadyReversed,
     EntryNotFound,
@@ -28,6 +30,7 @@ from src.core.observability import metrics
 from src.models.ledger import (
     Account,
     AccountKind,
+    AccountStatus,
     BalanceCheckpoint,
     Direction,
     Hold,
@@ -37,17 +40,22 @@ from src.models.ledger import (
     LedgerLine,
 )
 from src.schemas.ledger import (
+    AccountBalance,
     AccountCreate,
     AccountEntriesPage,
     AccountEntryItem,
+    AccountRead,
     BalanceCheckpointRead,
     CurrencyTrialBalance,
+    FxConversionCreate,
+    FxConversionRead,
     HoldCaptureCreate,
     HoldCreate,
     HoldRead,
     JournalEntryCreate,
     JournalEntryRead,
     LedgerLineRead,
+    PruneIdempotencyResult,
     TransferCreate,
     TransferRead,
     TrialBalanceRead,
@@ -58,6 +66,8 @@ RETRYABLE_SQLSTATES = {"40001", "40P01"}  # serialization_failure, deadlock_dete
 UNIQUE_VIOLATION_SQLSTATE = "23505"
 
 __all__ = [
+    "AccountClosed",
+    "AccountFrozen",
     "AccountNotFound",
     "EntryAlreadyReversed",
     "EntryNotFound",
@@ -311,6 +321,13 @@ async def _lock_accounts_and_validate(
         for account_id in ids:
             if accounts[account_id].currency != expected_currency:
                 raise InvalidTransfer("currency mismatch between accounts and transfer")
+
+    for account_id in ids:
+        acct = accounts[account_id]
+        if acct.status == AccountStatus.CLOSED.value:
+            raise AccountClosed(f"account {account_id} is closed")
+        if acct.status == AccountStatus.FROZEN.value and net_deltas.get(account_id, 0) < 0:
+            raise AccountFrozen(f"account {account_id} is frozen for debits")
 
     # Rows are locked, so no concurrent debit or hold can interleave between check and insert.
     wallets_to_check = [
@@ -1003,3 +1020,244 @@ async def get_trial_balance(session: AsyncSession) -> TrialBalanceRead:
         balanced=all(item.balanced for item in currencies),
         currencies=currencies,
     )
+
+
+async def list_accounts(
+    session: AsyncSession,
+    *,
+    limit: int = 50,
+    currency: str | None = None,
+    kind: str | None = None,
+    status: str | None = None,
+) -> list[AccountBalance]:
+    stmt = select(Account)
+    if currency is not None:
+        stmt = stmt.where(Account.currency == currency)
+    if kind is not None:
+        stmt = stmt.where(Account.kind == kind)
+    if status is not None:
+        stmt = stmt.where(Account.status == status)
+    stmt = stmt.order_by(Account.created_at.desc()).limit(limit)
+    accounts = list((await session.execute(stmt)).scalars().all())
+    if not accounts:
+        return []
+    ids = [acct.id for acct in accounts]
+    balances = await get_balances(session, ids)
+    held = await get_held_amounts(session, ids)
+    return [
+        AccountBalance(
+            **AccountRead.model_validate(acct).model_dump(),
+            balance=balances[acct.id],
+            held_amount=held[acct.id],
+            available_balance=balances[acct.id] - held[acct.id],
+        )
+        for acct in accounts
+    ]
+
+
+async def update_account_status(
+    session: AsyncSession,
+    account_id: uuid.UUID,
+    new_status: AccountStatus,
+) -> AccountRead:
+    async def _op() -> AccountRead:
+        account = (
+            await session.execute(select(Account).where(Account.id == account_id).with_for_update())
+        ).scalar_one_or_none()
+        if account is None:
+            raise AccountNotFound(f"account {account_id} not found")
+        if account.status == AccountStatus.CLOSED.value and new_status != AccountStatus.CLOSED:
+            raise AccountClosed("closed account cannot be reopened")
+        if new_status == AccountStatus.CLOSED:
+            bal = await get_balance(session, account_id)
+            held = await get_held_amount(session, account_id)
+            if bal != 0 or held != 0:
+                raise InvalidTransfer("cannot close account with non-zero balance or active holds")
+        if account.status != new_status.value:
+            old_status = account.status
+            account.status = new_status.value
+            enqueue_event(
+                session,
+                "account.status_changed",
+                account.id,
+                {
+                    "account_id": str(account.id),
+                    "old_status": old_status,
+                    "new_status": new_status.value,
+                },
+            )
+            await session.flush()
+            await session.refresh(account)
+        return AccountRead.model_validate(account)
+
+    return await _run_observed("account_status_update", session, _op)
+
+
+async def _get_or_create_fx_clearing(
+    session: AsyncSession,
+    currency: str,
+    explicit_id: uuid.UUID | None,
+) -> uuid.UUID:
+    if explicit_id is not None:
+        return explicit_id
+    name = f"fx-clearing-{currency}"
+    existing = (
+        await session.execute(
+            select(Account.id)
+            .where(
+                Account.name == name,
+                Account.currency == currency,
+                Account.kind == AccountKind.SYSTEM.value,
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return existing
+    clearing = Account(name=name, currency=currency, kind=AccountKind.SYSTEM.value)
+    session.add(clearing)
+    await session.flush()
+    return clearing.id
+
+
+async def create_fx_conversion(
+    session: AsyncSession,
+    idempotency_key: str,
+    data: FxConversionCreate,
+) -> tuple[FxConversionRead, bool]:
+    """Execute an atomic 4-leg multi-currency FX conversion using integer rational rates."""
+
+    async def _op() -> tuple[FxConversionRead, bool]:
+        return await _fx_conversion_once(session, idempotency_key, data)
+
+    return await _run_observed("fx_conversion", session, _op)
+
+
+async def _fx_conversion_once(
+    session: AsyncSession,
+    idempotency_key: str,
+    data: FxConversionCreate,
+) -> tuple[FxConversionRead, bool]:
+    req_hash = _request_hash("fx_conversion", data.model_dump(mode="json"))
+    cached = await _claim_or_replay(session, idempotency_key, req_hash)
+    if cached is not None:
+        return FxConversionRead.model_validate(cached), True
+
+    if data.from_account_id == data.to_account_id:
+        raise InvalidTransfer("source and destination accounts must differ")
+
+    target_amount = (data.source_amount * data.rate_numerator) // data.rate_denominator
+    if target_amount <= 0:
+        raise InvalidTransfer("converted target amount must be positive")
+
+    src_preview = await session.get(Account, data.from_account_id)
+    if src_preview is None:
+        raise AccountNotFound(f"account {data.from_account_id} not found")
+    dst_preview = await session.get(Account, data.to_account_id)
+    if dst_preview is None:
+        raise AccountNotFound(f"account {data.to_account_id} not found")
+    if src_preview.currency == dst_preview.currency:
+        raise InvalidTransfer("FX conversion requires two different currencies")
+
+    src_ccy = src_preview.currency
+    dst_ccy = dst_preview.currency
+    src_clearing_id = await _get_or_create_fx_clearing(
+        session, src_ccy, data.source_clearing_account_id
+    )
+    dst_clearing_id = await _get_or_create_fx_clearing(
+        session, dst_ccy, data.target_clearing_account_id
+    )
+    all_ids = [data.from_account_id, data.to_account_id, src_clearing_id, dst_clearing_id]
+    if len(set(all_ids)) != 4:
+        raise InvalidTransfer("FX conversion requires four distinct accounts")
+
+    net_deltas = {
+        data.from_account_id: -data.source_amount,
+        src_clearing_id: data.source_amount,
+        dst_clearing_id: -target_amount,
+        data.to_account_id: target_amount,
+    }
+    accounts = await _lock_accounts_and_validate(session, all_ids, None, net_deltas)
+
+    src_clearing = accounts[src_clearing_id]
+    dst_clearing = accounts[dst_clearing_id]
+    if src_clearing.kind != AccountKind.SYSTEM.value or src_clearing.currency != src_ccy:
+        raise InvalidTransfer(f"source clearing account must be SYSTEM in {src_ccy}")
+    if dst_clearing.kind != AccountKind.SYSTEM.value or dst_clearing.currency != dst_ccy:
+        raise InvalidTransfer(f"target clearing account must be SYSTEM in {dst_ccy}")
+
+    entry = JournalEntry(
+        description=data.description
+        or f"FX {data.source_amount} {src_ccy} -> {target_amount} {dst_ccy}"
+    )
+    session.add(entry)
+    await session.flush()
+    session.add_all(
+        [
+            LedgerLine(
+                entry_id=entry.id,
+                account_id=data.from_account_id,
+                direction=Direction.DEBIT.value,
+                amount=data.source_amount,
+                currency=src_ccy,
+            ),
+            LedgerLine(
+                entry_id=entry.id,
+                account_id=src_clearing_id,
+                direction=Direction.CREDIT.value,
+                amount=data.source_amount,
+                currency=src_ccy,
+            ),
+            LedgerLine(
+                entry_id=entry.id,
+                account_id=dst_clearing_id,
+                direction=Direction.DEBIT.value,
+                amount=target_amount,
+                currency=dst_ccy,
+            ),
+            LedgerLine(
+                entry_id=entry.id,
+                account_id=data.to_account_id,
+                direction=Direction.CREDIT.value,
+                amount=target_amount,
+                currency=dst_ccy,
+            ),
+        ]
+    )
+    await session.flush()
+    await session.refresh(entry)
+
+    response = FxConversionRead(
+        entry_id=entry.id,
+        from_account_id=data.from_account_id,
+        to_account_id=data.to_account_id,
+        source_clearing_account_id=src_clearing_id,
+        target_clearing_account_id=dst_clearing_id,
+        source_amount=data.source_amount,
+        source_currency=src_ccy,
+        target_amount=target_amount,
+        target_currency=dst_ccy,
+        rate_numerator=data.rate_numerator,
+        rate_denominator=data.rate_denominator,
+        description=entry.description,
+        created_at=entry.created_at,
+    )
+    payload = response.model_dump(mode="json")
+    enqueue_event(session, "fx.converted", entry.id, payload)
+    await _store_idempotency_response(session, idempotency_key, payload)
+    return response, False
+
+
+async def prune_idempotency_keys(
+    session: AsyncSession,
+    *,
+    older_than_hours: int = 24,
+) -> PruneIdempotencyResult:
+    """Delete idempotency records older than ``older_than_hours`` without touching ledger data."""
+    cutoff = datetime.now(UTC) - timedelta(hours=older_than_hours)
+    async with session.begin():
+        result = await session.execute(
+            delete(IdempotencyKey).where(IdempotencyKey.created_at <= cutoff)
+        )
+        deleted = int(getattr(result, "rowcount", 0) or 0)
+    return PruneIdempotencyResult(deleted=deleted, cutoff=cutoff)

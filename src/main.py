@@ -8,11 +8,13 @@ from src.api.v1 import (
     accounts,
     api_keys,
     events,
+    fx,
     health,
     holds,
     journal_entries,
     ledger,
     transfers,
+    ui,
 )
 from src.core.database import engine
 from src.core.errors import LedgerError
@@ -41,10 +43,12 @@ async def ledger_error_handler(_: Request, exc: LedgerError) -> JSONResponse:
 
 
 app.include_router(health.router)
+app.include_router(ui.router)
 app.include_router(accounts.router, prefix="/api/v1")
 app.include_router(transfers.router, prefix="/api/v1")
 app.include_router(journal_entries.router, prefix="/api/v1")
 app.include_router(holds.router, prefix="/api/v1")
+app.include_router(fx.router, prefix="/api/v1")
 app.include_router(ledger.router, prefix="/api/v1")
 app.include_router(events.router, prefix="/api/v1")
 app.include_router(api_keys.router, prefix="/api/v1")

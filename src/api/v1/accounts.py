@@ -11,6 +11,7 @@ from src.schemas.ledger import (
     AccountCreate,
     AccountEntriesPage,
     AccountRead,
+    AccountStatusUpdate,
     BalanceCheckpointRead,
 )
 from src.services import ledger_service
@@ -20,7 +21,10 @@ SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
 
 @router.post(
-    "", response_model=AccountRead, status_code=201, dependencies=[Depends(require_scope("write"))]
+    "",
+    response_model=AccountRead,
+    status_code=201,
+    dependencies=[Depends(require_scope("write"))],
 )
 async def create_account(data: AccountCreate, session: SessionDep) -> AccountRead:
     account = await ledger_service.create_account(session, data)
@@ -28,7 +32,30 @@ async def create_account(data: AccountCreate, session: SessionDep) -> AccountRea
 
 
 @router.get(
-    "/{account_id}", response_model=AccountBalance, dependencies=[Depends(require_scope("read"))]
+    "",
+    response_model=list[AccountBalance],
+    dependencies=[Depends(require_scope("read"))],
+)
+async def list_accounts(
+    session: SessionDep,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    currency: Annotated[str | None, Query(pattern=r"^[A-Z]{3}$")] = None,
+    kind: Annotated[str | None, Query(pattern=r"^(WALLET|SYSTEM)$")] = None,
+    status: Annotated[str | None, Query(pattern=r"^(ACTIVE|FROZEN|CLOSED)$")] = None,
+) -> list[AccountBalance]:
+    return await ledger_service.list_accounts(
+        session,
+        limit=limit,
+        currency=currency,
+        kind=kind,
+        status=status,
+    )
+
+
+@router.get(
+    "/{account_id}",
+    response_model=AccountBalance,
+    dependencies=[Depends(require_scope("read"))],
 )
 async def read_account(account_id: uuid.UUID, session: SessionDep) -> AccountBalance:
     account = await ledger_service.get_account(session, account_id)
@@ -40,6 +67,19 @@ async def read_account(account_id: uuid.UUID, session: SessionDep) -> AccountBal
         held_amount=held_amount,
         available_balance=balance - held_amount,
     )
+
+
+@router.patch(
+    "/{account_id}/status",
+    response_model=AccountRead,
+    dependencies=[Depends(require_scope("admin"))],
+)
+async def update_account_status(
+    account_id: uuid.UUID,
+    data: AccountStatusUpdate,
+    session: SessionDep,
+) -> AccountRead:
+    return await ledger_service.update_account_status(session, account_id, data.status)
 
 
 @router.post(

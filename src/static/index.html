@@ -1,0 +1,827 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Double-Entry Ledger Console</title>
+  <style>
+    :root {
+      --canvas: #f6f7f5;
+      --surface: #ffffff;
+      --ink: #141a21;
+      --muted: #55616e;
+      --line: #d8dee4;
+      --line-soft: #eaedf0;
+      --primary: #1e4e8c;
+      --primary-dark: #163b6b;
+      --emerald: #136f48;
+      --emerald-bg: #e8f5ee;
+      --crimson: #b42318;
+      --crimson-bg: #fdedec;
+      --amber: #9a5b13;
+      --amber-bg: #fef4e6;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--canvas);
+      color: var(--ink);
+      line-height: 1.45;
+      font-size: 14px;
+    }
+
+    header {
+      background: var(--ink);
+      color: #f8fafc;
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid #26303c;
+    }
+    .brand { display: flex; align-items: baseline; gap: 12px; }
+    .brand h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
+    .brand span { color: #9fb0c2; font-size: 12px; }
+
+    .top-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .top-controls input {
+      background: #1f2933;
+      border: 1px solid #394857;
+      color: #f8fafc;
+      border-radius: 4px;
+      padding: 6px 10px;
+      font-size: 13px;
+      width: 210px;
+    }
+    .top-controls input::placeholder { color: #8c9dad; }
+    .tb-pill {
+      padding: 4px 10px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--emerald-bg);
+      color: var(--emerald);
+      font-variant-numeric: tabular-nums;
+    }
+    .tb-pill.unbalanced { background: var(--crimson-bg); color: var(--crimson); }
+
+    button {
+      font: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      border-radius: 4px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--ink);
+      padding: 6px 12px;
+      cursor: pointer;
+    }
+    button:hover { background: #f0f3f6; }
+    button:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 1px;
+    }
+    button.primary {
+      background: var(--primary);
+      color: #ffffff;
+      border-color: var(--primary);
+    }
+    button.primary:hover { background: var(--primary-dark); }
+    button.danger { color: var(--crimson); border-color: #f1c3bf; }
+    button.danger:hover { background: var(--crimson-bg); }
+    button.ghost { background: transparent; color: #f8fafc; border-color: #465768; }
+    button.ghost:hover { background: #26323e; }
+
+    main {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 20px 24px 40px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.45fr) minmax(320px, 0.95fr);
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 960px) {
+      main { grid-template-columns: 1fr; padding: 16px; }
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .panel-head {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--line-soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+    .tab {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 6px 10px;
+      border-radius: 4px;
+      font-weight: 500;
+    }
+    .tab.active {
+      background: #e9f0f8;
+      color: var(--primary);
+      font-weight: 600;
+    }
+
+    .banner {
+      grid-column: 1 / -1;
+      padding: 10px 14px;
+      border-radius: 4px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      font-size: 13px;
+      display: none;
+    }
+    .banner.show { display: block; }
+    .banner.ok { background: var(--emerald-bg); border-color: #b7e1c9; color: var(--emerald); }
+    .banner.err { background: var(--crimson-bg); border-color: #f4c7c3; color: var(--crimson); }
+
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td {
+      padding: 9px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--line-soft);
+      vertical-align: middle;
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 12px;
+      background: #fafbfa;
+      white-space: nowrap;
+    }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; font-family: var(--mono); }
+    tbody tr.clickable { cursor: pointer; }
+    tbody tr.clickable:hover { background: #f4f7fb; }
+    tbody tr.selected { background: #eaf1f9; }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .badge.active { background: var(--emerald-bg); color: var(--emerald); }
+    .badge.frozen { background: var(--amber-bg); color: var(--amber); }
+    .badge.closed { background: var(--crimson-bg); color: var(--crimson); }
+    .badge.system { background: #eef2f6; color: #334155; }
+    .credit { color: var(--emerald); font-weight: 600; }
+    .debit { color: var(--crimson); font-weight: 600; }
+    .empty { padding: 24px 16px; color: var(--muted); text-align: center; }
+
+    .drawer {
+      border-top: 1px solid var(--line);
+      padding: 14px 16px;
+      background: #fafbfa;
+    }
+    .drawer-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .drawer-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
+    .mono { font-family: var(--mono); font-size: 12px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .actions-row { display: flex; gap: 6px; flex-wrap: wrap; }
+
+    form { padding: 16px; display: grid; gap: 12px; }
+    label { display: grid; gap: 4px; font-size: 12px; font-weight: 500; color: var(--muted); }
+    input, select {
+      font: inherit;
+      font-size: 13px;
+      padding: 7px 9px;
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      background: var(--surface);
+      color: var(--ink);
+      width: 100%;
+    }
+    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .hidden { display: none; }
+    .tb-grid { display: grid; gap: 10px; padding: 14px 16px; }
+    .tb-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 12px;
+      border: 1px solid var(--line-soft);
+      border-radius: 4px;
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Double-Entry Ledger Console</h1>
+      <span>Immutable append-only API workbench</span>
+    </div>
+    <div class="top-controls">
+      <span id="tb-badge" class="tb-pill">Trial balance: loading</span>
+      <input id="api-key-input" type="password" placeholder="Optional X-API-Key" aria-label="API key">
+      <button id="refresh-btn" class="ghost" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="banner" class="banner" role="status" aria-live="polite"></div>
+
+    <section class="panel" aria-label="Ledger explorer">
+      <div class="panel-head">
+        <div class="tabs" role="tablist">
+          <button class="tab active" type="button" data-view="accounts">Accounts</button>
+          <button class="tab" type="button" data-view="events">Outbox events</button>
+          <button class="tab" type="button" data-view="trial">Trial balance</button>
+        </div>
+        <span id="summary-count" class="muted">0 accounts</span>
+      </div>
+
+      <div id="view-accounts">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Account</th>
+                <th>Kind</th>
+                <th>Currency</th>
+                <th>Status</th>
+                <th class="num">Balance</th>
+                <th class="num">Held</th>
+                <th class="num">Available</th>
+              </tr>
+            </thead>
+            <tbody id="accounts-body"></tbody>
+          </table>
+        </div>
+        <div id="statement-drawer" class="drawer hidden">
+          <div class="drawer-head">
+            <div>
+              <h3 id="stmt-title">Account statement</h3>
+              <div id="stmt-id" class="mono muted"></div>
+            </div>
+            <div class="actions-row">
+              <button id="btn-checkpoint" type="button">Create checkpoint</button>
+              <button id="btn-toggle-freeze" type="button">Freeze</button>
+              <button id="btn-close-acct" class="danger" type="button">Close account</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Line</th>
+                  <th>Entry</th>
+                  <th>Description</th>
+                  <th class="num">Amount</th>
+                </tr>
+              </thead>
+              <tbody id="stmt-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="view-events" class="hidden">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Event</th>
+                <th>Status</th>
+                <th class="num">Attempts</th>
+                <th>Aggregate</th>
+              </tr>
+            </thead>
+            <tbody id="events-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="view-trial" class="hidden">
+        <div id="trial-grid" class="tb-grid"></div>
+      </div>
+    </section>
+
+    <aside class="panel" aria-label="Operations workbench">
+      <div class="panel-head">
+        <div class="tabs" role="tablist">
+          <button class="tab active" type="button" data-form="account">New account</button>
+          <button class="tab" type="button" data-form="transfer">Transfer</button>
+          <button class="tab" type="button" data-form="fx">FX convert</button>
+          <button class="tab" type="button" data-form="hold">Hold</button>
+          <button class="tab" type="button" data-form="reverse">Reverse</button>
+        </div>
+      </div>
+
+      <form id="form-account">
+        <label>Account name
+          <input name="name" required placeholder="alice">
+        </label>
+        <div class="row-2">
+          <label>Currency (ISO 4217)
+            <input name="currency" required maxlength="3" value="USD">
+          </label>
+          <label>Kind
+            <select name="kind">
+              <option value="WALLET">WALLET</option>
+              <option value="SYSTEM">SYSTEM</option>
+            </select>
+          </label>
+        </div>
+        <button class="primary" type="submit">Create account</button>
+      </form>
+
+      <form id="form-transfer" class="hidden">
+        <label>From account
+          <select name="from_account_id" class="acct-select" required></select>
+        </label>
+        <label>To account
+          <select name="to_account_id" class="acct-select" required></select>
+        </label>
+        <div class="row-2">
+          <label>Amount (minor units)
+            <input name="amount" type="number" min="1" required value="1000">
+          </label>
+          <label>Currency
+            <input name="currency" required maxlength="3" value="USD">
+          </label>
+        </div>
+        <label>Description
+          <input name="description" placeholder="Invoice #104">
+        </label>
+        <button class="primary" type="submit">Send transfer</button>
+      </form>
+
+      <form id="form-fx" class="hidden">
+        <label>From account (source currency)
+          <select name="from_account_id" class="acct-select" required></select>
+        </label>
+        <label>To account (target currency)
+          <select name="to_account_id" class="acct-select" required></select>
+        </label>
+        <label>Source amount (minor units)
+          <input name="source_amount" type="number" min="1" required value="1000">
+        </label>
+        <div class="row-2">
+          <label>Rate numerator
+            <input name="rate_numerator" type="number" min="1" required value="92">
+          </label>
+          <label>Rate denominator
+            <input name="rate_denominator" type="number" min="1" required value="100">
+          </label>
+        </div>
+        <label>Description
+          <input name="description" placeholder="USD to EUR conversion">
+        </label>
+        <button class="primary" type="submit">Convert currency</button>
+      </form>
+
+      <form id="form-hold" class="hidden">
+        <label>Account
+          <select name="account_id" class="acct-select" required></select>
+        </label>
+        <div class="row-2">
+          <label>Amount (minor units)
+            <input name="amount" type="number" min="1" required value="500">
+          </label>
+          <label>Currency
+            <input name="currency" required maxlength="3" value="USD">
+          </label>
+        </div>
+        <label>Expires in seconds (optional)
+          <input name="expires_in_seconds" type="number" min="1" placeholder="3600">
+        </label>
+        <label>Description
+          <input name="description" placeholder="Authorization hold">
+        </label>
+        <button class="primary" type="submit">Place hold</button>
+      </form>
+
+      <form id="form-reverse" class="hidden">
+        <label>Journal entry ID
+          <input name="entry_id" required placeholder="UUID from statement">
+        </label>
+        <label>Reason (optional)
+          <input name="description" placeholder="Customer refund">
+        </label>
+        <button class="primary" type="submit">Reverse entry</button>
+      </form>
+    </aside>
+  </main>
+
+  <script>
+    const state = { accounts: [], selectedAccount: null };
+
+    function uid() {
+      return (crypto && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    }
+
+    function showBanner(msg, isError = false) {
+      const el = document.getElementById("banner");
+      el.textContent = msg;
+      el.className = `banner show ${isError ? "err" : "ok"}`;
+    }
+
+    async function api(path, opts = {}) {
+      const headers = Object.assign({}, opts.headers || {});
+      const apiKey = document.getElementById("api-key-input").value.trim();
+      if (apiKey) headers["X-API-Key"] = apiKey;
+      if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+      if (opts.idempotent) headers["Idempotency-Key"] = uid();
+      const resp = await fetch(path, {
+        method: opts.method || "GET",
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      const text = await resp.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+      if (!resp.ok) {
+        const detail = (data && (data.detail || data.error)) || `HTTP ${resp.status}`;
+        throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+      }
+      return data;
+    }
+
+    function clearEl(el) {
+      while (el.firstChild) el.removeChild(el.firstChild);
+    }
+
+    function cell(text, cls) {
+      const td = document.createElement("td");
+      td.textContent = text;
+      if (cls) td.className = cls;
+      return td;
+    }
+
+    function badge(text, cls) {
+      const s = document.createElement("span");
+      s.className = `badge ${cls}`;
+      s.textContent = text;
+      return s;
+    }
+
+    function renderAccounts() {
+      const tbody = document.getElementById("accounts-body");
+      clearEl(tbody);
+      document.getElementById("summary-count").textContent =
+        `${state.accounts.length} account${state.accounts.length === 1 ? "" : "s"}`;
+
+      if (!state.accounts.length) {
+        const tr = document.createElement("tr");
+        const td = cell("No accounts yet. Create one using the form on the right.", "empty");
+        td.colSpan = 7;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      }
+
+      for (const acct of state.accounts) {
+        const tr = document.createElement("tr");
+        tr.className = "clickable";
+        if (state.selectedAccount && state.selectedAccount.id === acct.id) {
+          tr.classList.add("selected");
+        }
+        tr.addEventListener("click", () => selectAccount(acct));
+
+        const nameTd = document.createElement("td");
+        const nameDiv = document.createElement("div");
+        nameDiv.textContent = acct.name;
+        const idDiv = document.createElement("div");
+        idDiv.textContent = acct.id.slice(0, 8);
+        idDiv.className = "mono muted";
+        nameTd.append(nameDiv, idDiv);
+        tr.appendChild(nameTd);
+
+        const kindTd = document.createElement("td");
+        kindTd.appendChild(badge(acct.kind, acct.kind === "SYSTEM" ? "system" : "active"));
+        tr.appendChild(kindTd);
+
+        tr.appendChild(cell(acct.currency, "mono"));
+
+        const stTd = document.createElement("td");
+        const stCls = acct.status === "ACTIVE" ? "active" : (acct.status === "FROZEN" ? "frozen" : "closed");
+        stTd.appendChild(badge(acct.status, stCls));
+        tr.appendChild(stTd);
+
+        tr.appendChild(cell(String(acct.balance), "num"));
+        tr.appendChild(cell(String(acct.held_amount), "num"));
+        tr.appendChild(cell(String(acct.available_balance), "num"));
+        tbody.appendChild(tr);
+      }
+
+      for (const sel of document.querySelectorAll(".acct-select")) {
+        const prev = sel.value;
+        clearEl(sel);
+        for (const acct of state.accounts) {
+          const opt = document.createElement("option");
+          opt.value = acct.id;
+          opt.textContent = `${acct.name} (${acct.currency}, ${acct.kind}, avail ${acct.available_balance})`;
+          sel.appendChild(opt);
+        }
+        if (prev && state.accounts.some(a => a.id === prev)) sel.value = prev;
+      }
+    }
+
+    async function selectAccount(acct) {
+      state.selectedAccount = acct;
+      renderAccounts();
+      const drawer = document.getElementById("statement-drawer");
+      drawer.classList.remove("hidden");
+      document.getElementById("stmt-title").textContent = `${acct.name} (${acct.currency})`;
+      document.getElementById("stmt-id").textContent = acct.id;
+      const freezeBtn = document.getElementById("btn-toggle-freeze");
+      freezeBtn.textContent = acct.status === "FROZEN" ? "Unfreeze" : "Freeze";
+      freezeBtn.disabled = acct.status === "CLOSED";
+      document.getElementById("btn-close-acct").disabled = acct.status === "CLOSED";
+
+      const tbody = document.getElementById("stmt-body");
+      clearEl(tbody);
+      try {
+        const page = await api(`/api/v1/accounts/${acct.id}/entries?limit=25`);
+        if (!page.items.length) {
+          const tr = document.createElement("tr");
+          const td = cell("No entries recorded for this account.", "empty");
+          td.colSpan = 4;
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          return;
+        }
+        for (const item of page.items) {
+          const tr = document.createElement("tr");
+          tr.appendChild(cell(String(item.line_id), "mono"));
+          tr.appendChild(cell(item.entry_id.slice(0, 8), "mono"));
+          tr.appendChild(cell(item.description || (item.reverses_entry_id ? "Reversal" : "Transfer")));
+          const amtText = item.signed_amount >= 0 ? `+${item.signed_amount}` : `${item.signed_amount}`;
+          tr.appendChild(cell(amtText, `num ${item.signed_amount >= 0 ? "credit" : "debit"}`));
+          tbody.appendChild(tr);
+        }
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    }
+
+    async function loadTrialBalance() {
+      const tb = await api("/api/v1/ledger/trial-balance");
+      const pill = document.getElementById("tb-badge");
+      pill.textContent = tb.balanced ? "Trial balance: balanced" : "Trial balance: mismatch";
+      pill.className = tb.balanced ? "tb-pill" : "tb-pill unbalanced";
+
+      const grid = document.getElementById("trial-grid");
+      clearEl(grid);
+      if (!tb.currencies.length) {
+        grid.appendChild(cell("No posted entries yet.", "empty"));
+        return;
+      }
+      for (const c of tb.currencies) {
+        const row = document.createElement("div");
+        row.className = "tb-row";
+        const left = document.createElement("div");
+        const title = document.createElement("strong");
+        title.textContent = c.currency;
+        const meta = document.createElement("div");
+        meta.className = "muted";
+        meta.textContent = `${c.entry_count} entries, ${c.line_count} lines, active holds ${c.active_holds_total}`;
+        left.append(title, meta);
+
+        const right = document.createElement("div");
+        right.className = "mono";
+        right.textContent = `DR ${c.total_debits} / CR ${c.total_credits}`;
+        row.append(left, right);
+        grid.appendChild(row);
+      }
+    }
+
+    async function loadEvents() {
+      const page = await api("/api/v1/events?limit=40");
+      const tbody = document.getElementById("events-body");
+      clearEl(tbody);
+      if (!page.items.length) {
+        const tr = document.createElement("tr");
+        const td = cell("No outbox events emitted yet.", "empty");
+        td.colSpan = 5;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+      for (const ev of page.items) {
+        const tr = document.createElement("tr");
+        tr.appendChild(cell(String(ev.id), "mono"));
+        tr.appendChild(cell(ev.event_type, "mono"));
+        const stTd = document.createElement("td");
+        stTd.appendChild(badge(ev.status, ev.status === "DELIVERED" ? "active" : (ev.status === "PENDING" ? "frozen" : "closed")));
+        tr.appendChild(stTd);
+        tr.appendChild(cell(String(ev.attempts), "num"));
+        tr.appendChild(cell(String(ev.aggregate_id).slice(0, 8), "mono"));
+        tbody.appendChild(tr);
+      }
+    }
+
+    async function refreshAll() {
+      try {
+        state.accounts = await api("/api/v1/accounts?limit=100");
+        renderAccounts();
+        await Promise.all([loadTrialBalance(), loadEvents()]);
+        if (state.selectedAccount) {
+          const fresh = state.accounts.find(a => a.id === state.selectedAccount.id);
+          if (fresh) await selectAccount(fresh);
+        }
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    }
+
+    for (const tab of document.querySelectorAll("[data-view]")) {
+      tab.addEventListener("click", () => {
+        for (const t of document.querySelectorAll("[data-view]")) t.classList.remove("active");
+        tab.classList.add("active");
+        const view = tab.dataset.view;
+        for (const name of ["accounts", "events", "trial"]) {
+          document.getElementById(`view-${name}`).classList.toggle("hidden", name !== view);
+        }
+      });
+    }
+
+    for (const tab of document.querySelectorAll("[data-form]")) {
+      tab.addEventListener("click", () => {
+        for (const t of document.querySelectorAll("[data-form]")) t.classList.remove("active");
+        tab.classList.add("active");
+        const form = tab.dataset.form;
+        for (const name of ["account", "transfer", "fx", "hold", "reverse"]) {
+          document.getElementById(`form-${name}`).classList.toggle("hidden", name !== form);
+        }
+      });
+    }
+
+    document.getElementById("refresh-btn").addEventListener("click", refreshAll);
+
+    document.getElementById("btn-checkpoint").addEventListener("click", async () => {
+      if (!state.selectedAccount) return;
+      try {
+        const cp = await api(`/api/v1/accounts/${state.selectedAccount.id}/checkpoints`, { method: "POST" });
+        showBanner(`Checkpoint recorded through line ${cp.through_line_id} (balance ${cp.balance}).`);
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+
+    document.getElementById("btn-toggle-freeze").addEventListener("click", async () => {
+      if (!state.selectedAccount) return;
+      const next = state.selectedAccount.status === "FROZEN" ? "ACTIVE" : "FROZEN";
+      try {
+        await api(`/api/v1/accounts/${state.selectedAccount.id}/status`, {
+          method: "PATCH",
+          body: { status: next },
+        });
+        showBanner(`Account status changed to ${next}.`);
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+
+    document.getElementById("btn-close-acct").addEventListener("click", async () => {
+      if (!state.selectedAccount) return;
+      try {
+        await api(`/api/v1/accounts/${state.selectedAccount.id}/status`, {
+          method: "PATCH",
+          body: { status: "CLOSED" },
+        });
+        showBanner("Account closed.");
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+
+    document.getElementById("form-account").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const acct = await api("/api/v1/accounts", {
+          method: "POST",
+          body: {
+            name: String(fd.get("name")),
+            currency: String(fd.get("currency")).toUpperCase(),
+            kind: String(fd.get("kind")),
+          },
+        });
+        showBanner(`Created account ${acct.name} (${acct.currency}).`);
+        e.target.reset();
+        e.target.currency.value = "USD";
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+
+    document.getElementById("form-transfer").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const tx = await api("/api/v1/transfers", {
+          method: "POST",
+          idempotent: true,
+          body: {
+            from_account_id: String(fd.get("from_account_id")),
+            to_account_id: String(fd.get("to_account_id")),
+            amount: Number(fd.get("amount")),
+            currency: String(fd.get("currency")).toUpperCase(),
+            description: String(fd.get("description") || ""),
+          },
+        });
+        showBanner(`Transfer posted: ${tx.amount} ${tx.currency} (entry ${tx.entry_id.slice(0, 8)}).`);
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+
+    document.getElementById("form-fx").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const fx = await api("/api/v1/fx/conversions", {
+          method: "POST",
+          idempotent: true,
+          body: {
+            from_account_id: String(fd.get("from_account_id")),
+            to_account_id: String(fd.get("to_account_id")),
+            source_amount: Number(fd.get("source_amount")),
+            rate_numerator: Number(fd.get("rate_numerator")),
+            rate_denominator: Number(fd.get("rate_denominator")),
+            description: String(fd.get("description") || ""),
+          },
+        });
+        showBanner(`Converted ${fx.source_amount} ${fx.source_currency} to ${fx.target_amount} ${fx.target_currency}.`);
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+
+    document.getElementById("form-hold").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const body = {
+        account_id: String(fd.get("account_id")),
+        amount: Number(fd.get("amount")),
+        currency: String(fd.get("currency")).toUpperCase(),
+        description: String(fd.get("description") || ""),
+      };
+      const exp = String(fd.get("expires_in_seconds") || "").trim();
+      if (exp) body.expires_in_seconds = Number(exp);
+      try {
+        const hold = await api("/api/v1/holds", { method: "POST", idempotent: true, body });
+        showBanner(`Hold placed: ${hold.amount} ${hold.currency} (${hold.id.slice(0, 8)}).`);
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+
+    document.getElementById("form-reverse").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const entryId = String(fd.get("entry_id")).trim();
+      const desc = String(fd.get("description") || "").trim();
+      try {
+        const rev = await api(`/api/v1/journal-entries/${entryId}/reverse`, {
+          method: "POST",
+          idempotent: true,
+          body: desc ? { description: desc } : {},
+        });
+        showBanner(`Reversed entry ${entryId.slice(0, 8)} via ${rev.id.slice(0, 8)}.`);
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+
+    refreshAll();
+  </script>
+</body>
+</html>
