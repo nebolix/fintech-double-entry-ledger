@@ -12,6 +12,18 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import get_settings
+from src.core.errors import (
+    AccountNotFound,
+    EntryAlreadyReversed,
+    EntryNotFound,
+    HoldExpired,
+    HoldNotActive,
+    HoldNotFound,
+    IdempotencyKeyReuse,
+    InsufficientFunds,
+    InvalidTransfer,
+    LedgerError,
+)
 from src.core.observability import metrics
 from src.models.ledger import (
     Account,
@@ -40,63 +52,23 @@ from src.schemas.ledger import (
     TransferRead,
     TrialBalanceRead,
 )
+from src.services.outbox_service import enqueue_event
 
 RETRYABLE_SQLSTATES = {"40001", "40P01"}  # serialization_failure, deadlock_detected
 UNIQUE_VIOLATION_SQLSTATE = "23505"
 
-
-class LedgerError(Exception):
-    status_code = 400
-    code = "ledger_error"
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message)
-        self.message = message
-
-
-class AccountNotFound(LedgerError):
-    status_code = 404
-    code = "account_not_found"
-
-
-class EntryNotFound(LedgerError):
-    status_code = 404
-    code = "entry_not_found"
-
-
-class EntryAlreadyReversed(LedgerError):
-    status_code = 409
-    code = "entry_already_reversed"
-
-
-class HoldNotFound(LedgerError):
-    status_code = 404
-    code = "hold_not_found"
-
-
-class HoldNotActive(LedgerError):
-    status_code = 409
-    code = "hold_not_active"
-
-
-class HoldExpired(LedgerError):
-    status_code = 409
-    code = "hold_expired"
-
-
-class InvalidTransfer(LedgerError):
-    status_code = 422
-    code = "invalid_transfer"
-
-
-class InsufficientFunds(LedgerError):
-    status_code = 422
-    code = "insufficient_funds"
-
-
-class IdempotencyKeyReuse(LedgerError):
-    status_code = 422
-    code = "idempotency_key_reuse"
+__all__ = [
+    "AccountNotFound",
+    "EntryAlreadyReversed",
+    "EntryNotFound",
+    "HoldExpired",
+    "HoldNotActive",
+    "HoldNotFound",
+    "IdempotencyKeyReuse",
+    "InsufficientFunds",
+    "InvalidTransfer",
+    "LedgerError",
+]
 
 
 def _sqlstate(exc: BaseException) -> str | None:
@@ -429,7 +401,9 @@ async def _transfer_once(
         description=data.description,
         created_at=entry.created_at,
     )
-    await _store_idempotency_response(session, idempotency_key, response.model_dump(mode="json"))
+    payload = response.model_dump(mode="json")
+    enqueue_event(session, "transfer.posted", entry.id, payload)
+    await _store_idempotency_response(session, idempotency_key, payload)
     return response, False
 
 
@@ -516,7 +490,9 @@ async def _journal_entry_once(
         await session.refresh(db_line)
 
     response = _build_entry_read(entry, db_lines)
-    await _store_idempotency_response(session, idempotency_key, response.model_dump(mode="json"))
+    payload = response.model_dump(mode="json")
+    enqueue_event(session, "journal_entry.posted", entry.id, payload)
+    await _store_idempotency_response(session, idempotency_key, payload)
     return response, False
 
 
@@ -650,7 +626,9 @@ async def _reverse_once(
         await session.refresh(db_line)
 
     response = _build_entry_read(reversal_entry, db_lines)
-    await _store_idempotency_response(session, idempotency_key, response.model_dump(mode="json"))
+    payload = response.model_dump(mode="json")
+    enqueue_event(session, "entry.reversed", reversal_entry.id, payload)
+    await _store_idempotency_response(session, idempotency_key, payload)
     return response, False
 
 
@@ -745,7 +723,9 @@ async def _create_hold_once(
     await session.refresh(hold)
 
     response = HoldRead.model_validate(hold)
-    await _store_idempotency_response(session, idempotency_key, response.model_dump(mode="json"))
+    payload = response.model_dump(mode="json")
+    enqueue_event(session, "hold.created", hold.id, payload)
+    await _store_idempotency_response(session, idempotency_key, payload)
     return response, False
 
 
@@ -844,7 +824,9 @@ async def _capture_hold_once(
     await session.refresh(hold)
 
     response = HoldRead.model_validate(hold)
-    await _store_idempotency_response(session, idempotency_key, response.model_dump(mode="json"))
+    payload = response.model_dump(mode="json")
+    enqueue_event(session, "hold.captured", hold.id, payload)
+    await _store_idempotency_response(session, idempotency_key, payload)
     return response, False
 
 
@@ -885,7 +867,9 @@ async def _void_hold_once(
     await session.refresh(hold)
 
     response = HoldRead.model_validate(hold)
-    await _store_idempotency_response(session, idempotency_key, response.model_dump(mode="json"))
+    payload = response.model_dump(mode="json")
+    enqueue_event(session, "hold.voided", hold.id, payload)
+    await _store_idempotency_response(session, idempotency_key, payload)
     return response, False
 
 

@@ -13,6 +13,13 @@ class Settings(BaseSettings):
     # (serialization failures are retried by the service). See docs/adr/0002.
     db_isolation_level: str = "READ COMMITTED"
     max_transaction_retries: int = 5
+    # Optional API key auth & token-bucket rate limiting (disabled by default)
+    auth_enabled: bool = False
+    bootstrap_admin_key: str | None = None
+    rate_limit_enabled: bool = False
+    rate_limit_rpm: int = 120
+    rate_limit_burst: int = 30
+    outbox_max_attempts: int = 5
 
 
 @lru_cache

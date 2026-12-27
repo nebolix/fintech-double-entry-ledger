@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.models.ledger import Direction
 
@@ -161,3 +161,84 @@ class CurrencyTrialBalance(BaseModel):
 class TrialBalanceRead(BaseModel):
     balanced: bool
     currencies: list[CurrencyTrialBalance]
+
+
+ALLOWED_API_SCOPES = frozenset({"read", "write", "admin"})
+
+
+class OutboxEventRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    event_type: str
+    aggregate_id: uuid.UUID
+    payload: dict[str, object]
+    status: str
+    attempts: int
+    next_attempt_at: datetime
+    last_error: str | None
+    created_at: datetime
+    delivered_at: datetime | None
+
+
+class OutboxEventsPage(BaseModel):
+    items: list[OutboxEventRead]
+    next_cursor: int | None
+
+
+class DispatchSummary(BaseModel):
+    claimed: int
+    delivered: int
+    retried: int
+    dead_lettered: int
+
+
+class WebhookCreate(BaseModel):
+    url: str = Field(min_length=8, max_length=500, pattern=r"^https?://.+")
+    event_types: list[str] = Field(default_factory=list, max_length=20)
+    signing_secret: str | None = Field(default=None, min_length=16, max_length=128)
+
+
+class WebhookRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    url: str
+    event_types: list[str]
+    is_active: bool
+    created_at: datetime
+
+
+class WebhookCreatedRead(WebhookRead):
+    signing_secret: str
+
+
+class ApiKeyCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    scopes: list[str] = Field(min_length=1, max_length=3)
+
+    @field_validator("scopes")
+    @classmethod
+    def _validate_scopes(cls, value: list[str]) -> list[str]:
+        cleaned = sorted(set(value))
+        invalid = set(cleaned) - ALLOWED_API_SCOPES
+        if invalid:
+            raise ValueError(f"invalid scopes: {sorted(invalid)}")
+        return cleaned
+
+
+class ApiKeyRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    name: str
+    key_prefix: str
+    scopes: list[str]
+    is_active: bool
+    created_at: datetime
+    revoked_at: datetime | None
+    last_used_at: datetime | None
+
+
+class ApiKeyCreatedRead(ApiKeyRead):
+    raw_key: str
