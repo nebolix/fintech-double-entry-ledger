@@ -60,3 +60,67 @@ async def test_opposing_transfers_do_not_deadlock_and_conserve_money(
     async with SessionFactory() as session:
         debits, credits = await ledger_totals(session)
     assert debits == credits
+
+
+async def test_concurrent_reversals_succeed_only_once(client: httpx.AsyncClient) -> None:
+    """20 concurrent reversals with distinct keys: exactly 1 succeeds, 19 return 409."""
+    alice = await make_account(client)
+    bob = await make_account(client)
+    await fund(client, alice, 1_000)
+    tx = await transfer(client, alice, bob, 400)
+    assert tx.status_code == 201
+    entry_id = tx.json()["entry_id"]
+
+    responses = await asyncio.gather(
+        *(
+            client.post(
+                f"/api/v1/journal-entries/{entry_id}/reverse",
+                headers={"Idempotency-Key": str(uuid.uuid4())},
+            )
+            for _ in range(20)
+        )
+    )
+
+    ok = [r for r in responses if r.status_code == 201]
+    conflicts = [r for r in responses if r.status_code == 409]
+    assert len(ok) == 1, [r.status_code for r in responses]
+    assert len(conflicts) == 19
+    assert await balance(client, alice) == 1_000
+    assert await balance(client, bob) == 0
+    async with SessionFactory() as session:
+        debits, credits = await ledger_totals(session)
+    assert debits == credits
+
+
+async def test_concurrent_reversal_and_spend_never_overdrafts(client: httpx.AsyncClient) -> None:
+    """10 reversals racing 10 full-balance spends: exactly 1 succeeds, Bob never goes negative."""
+    alice = await make_account(client)
+    bob = await make_account(client)
+    charlie = await make_account(client)
+    await fund(client, alice, 1_000)
+    tx = await transfer(client, alice, bob, 1_000)
+    assert tx.status_code == 201
+    entry_id = tx.json()["entry_id"]
+
+    reversals = [
+        client.post(
+            f"/api/v1/journal-entries/{entry_id}/reverse",
+            headers={"Idempotency-Key": str(uuid.uuid4())},
+        )
+        for _ in range(10)
+    ]
+    spends = [transfer(client, bob, charlie, 1_000) for _ in range(10)]
+    responses = await asyncio.gather(*reversals, *spends)
+
+    statuses = [r.status_code for r in responses]
+    assert statuses.count(201) == 1, statuses
+    assert all(code in (201, 409, 422) for code in statuses), statuses
+
+    bal_a = await balance(client, alice)
+    bal_b = await balance(client, bob)
+    bal_c = await balance(client, charlie)
+    assert bal_a >= 0 and bal_b >= 0 and bal_c >= 0
+    assert bal_a + bal_b + bal_c == 1_000
+    async with SessionFactory() as session:
+        debits, credits = await ledger_totals(session)
+    assert debits == credits
