@@ -25,7 +25,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from src.models.ddl import CREATE_STATEMENTS
+from src.models.ddl import CHECKPOINT_APPEND_ONLY_TRIGGER_SQL, CREATE_STATEMENTS
 
 
 class Base(DeclarativeBase):
@@ -42,6 +42,12 @@ class AccountKind(enum.StrEnum):
 class Direction(enum.StrEnum):
     DEBIT = "DEBIT"
     CREDIT = "CREDIT"
+
+
+class HoldStatus(enum.StrEnum):
+    ACTIVE = "ACTIVE"
+    CAPTURED = "CAPTURED"
+    VOIDED = "VOIDED"
 
 
 class Account(Base):
@@ -114,7 +120,58 @@ class IdempotencyKey(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class Hold(Base):
+    __tablename__ = "holds"
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="ck_holds_amount_positive"),
+        CheckConstraint(
+            "captured_amount >= 0 AND captured_amount <= amount",
+            name="ck_holds_captured_bounds",
+        ),
+        CheckConstraint("status IN ('ACTIVE', 'CAPTURED', 'VOIDED')", name="ck_holds_status"),
+        CheckConstraint("currency ~ '^[A-Z]{3}$'", name="ck_holds_currency_iso4217"),
+        Index(
+            "ix_holds_account_id_active",
+            "account_id",
+            postgresql_where=text("status = 'ACTIVE'"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
+    currency: Mapped[str] = mapped_column(String(3))
+    amount: Mapped[int] = mapped_column(BigInteger)
+    captured_amount: Mapped[int] = mapped_column(BigInteger, default=0)
+    status: Mapped[str] = mapped_column(String(16), default=HoldStatus.ACTIVE.value)
+    description: Mapped[str] = mapped_column(String(500), default="")
+    capture_entry_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("journal_entries.id"), nullable=True
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class BalanceCheckpoint(Base):
+    __tablename__ = "balance_checkpoints"
+    __table_args__ = (
+        Index(
+            "uq_balance_checkpoints_account_through",
+            "account_id",
+            "through_line_id",
+            unique=True,
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
+    through_line_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ledger_lines.id"))
+    balance: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 @event.listens_for(Base.metadata, "after_create")
 def _install_ledger_triggers(target: Any, connection: Connection, **kw: Any) -> None:
     for statement in CREATE_STATEMENTS:
         connection.exec_driver_sql(statement)
+    connection.exec_driver_sql(CHECKPOINT_APPEND_ONLY_TRIGGER_SQL)

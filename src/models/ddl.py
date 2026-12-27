@@ -75,6 +75,16 @@ CREATE_STATEMENTS: list[str] = [
     """,
 ]
 
+CHECKPOINT_APPEND_ONLY_TRIGGER_SQL = """
+    CREATE TRIGGER balance_checkpoints_append_only
+        BEFORE UPDATE OR DELETE ON balance_checkpoints
+        FOR EACH ROW EXECUTE FUNCTION ledger_forbid_mutation()
+    """
+
+DROP_CHECKPOINT_TRIGGER_SQL = (
+    "DROP TRIGGER IF EXISTS balance_checkpoints_append_only ON balance_checkpoints"
+)
+
 DROP_STATEMENTS: list[str] = [
     "DROP TRIGGER IF EXISTS ledger_lines_entry_balanced ON ledger_lines",
     "DROP TRIGGER IF EXISTS ledger_lines_append_only ON ledger_lines",
