@@ -19,6 +19,7 @@ A production-grade double-entry ledger built with **FastAPI, SQLAlchemy 2.0 (asy
 | Auth & rate limiting (opt-in) | SHA-256 hashed scoped API keys (`read`/`write`/`admin`) and token-bucket `RateLimitMiddleware` (`X-RateLimit-*`, `429`). |
 | Multi-currency FX & lifecycle | Atomic 4-leg integer-rate FX conversions via clearing accounts (`/api/v1/fx/conversions`) and `ACTIVE`/`FROZEN`/`CLOSED` account controls. |
 | Typed SDK & Explorer UI | Zero-extra-dependency async `LedgerClient` (`src/sdk`) and self-contained interactive Ledger Console at `/ui`. |
+| Production hardening & worker | Security headers + `MAX_REQUEST_BODY_BYTES` (`413`), graceful `src/worker.py` outbox drainer, and 5-invariant reconciliation CLI/API. |
 | Idempotent mutations | Mandatory `Idempotency-Key` scoped per operation; replay returns the original response, different payload returns `422`. |
 | No float bugs | `BIGINT` minor units + ISO 4217 currency code. |
 
@@ -37,7 +38,15 @@ docker compose up --build        # API on http://localhost:8000 (/docs & Ledger 
 
 Optional security & throttling environment variables (see `.env.example`):
 `AUTH_ENABLED=true`, `BOOTSTRAP_ADMIN_KEY=<secret>`, `RATE_LIMIT_ENABLED=true`,
-`RATE_LIMIT_RPM=120`, `RATE_LIMIT_BURST=30`, `OUTBOX_MAX_ATTEMPTS=5`.
+`RATE_LIMIT_RPM=120`, `RATE_LIMIT_BURST=30`, `OUTBOX_MAX_ATTEMPTS=5`,
+`MAX_REQUEST_BODY_BYTES=1048576`, `OUTBOX_POLL_INTERVAL_SECONDS=1.0`, `OUTBOX_BATCH_SIZE=50`.
+
+Background outbox worker and independent reconciliation audit:
+
+```bash
+python -m src.worker              # drains pending outbox events (also runs via docker compose)
+python scripts/reconcile.py       # verifies 5 core DB invariants (exits 0 when healthy)
+```
 
 ## API
 
@@ -101,6 +110,7 @@ curl localhost:8000/api/v1/accounts/<alice>   # {"balance": ..., "held_amount": 
 | `POST /api/v1/holds/{id}/void` | Release active hold (requires `Idempotency-Key`) |
 | `POST /api/v1/fx/conversions` | Atomic 4-leg integer-rate FX conversion (requires `Idempotency-Key`) |
 | `GET /api/v1/ledger/trial-balance` | Per-currency reconciliation & active hold totals |
+| `GET /api/v1/ledger/reconcile` | Independent 5-invariant database audit (`admin`) |
 | `POST /api/v1/ledger/maintenance/prune-idempotency-keys` | Prune aged idempotency records (`admin`) |
 | `GET /api/v1/events` | Cursor-paginated transactional outbox events (`status`, `event_type`) |
 | `POST /api/v1/events/dispatch` | Drain pending outbox events with `SKIP LOCKED` (`admin`) |
@@ -126,6 +136,7 @@ async with LedgerClient("http://localhost:8000", api_key="ldgr_...") as sdk:
 
 Errors: `401 unauthorized`, `403 forbidden`, `404 account_not_found | entry_not_found | hold_not_found | webhook_not_found | api_key_not_found`,
 `409 account_frozen | account_closed | entry_already_reversed | hold_not_active | hold_expired`,
+`413 payload_too_large`,
 `422 insufficient_funds | invalid_transfer | idempotency_key_reuse`,
 `429 rate_limit_exceeded`.
 
@@ -158,6 +169,10 @@ python scripts/benchmark.py --accounts 10 --transfers 200 --concurrency 20
 `src/api` routes, `src/services` business logic, `src/models` schema + DB triggers,
 `src/core` config/DB/observability, `alembic/` migrations, `scripts/` benchmark,
 `docs/adr` decisions.
+
+## Release History
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
