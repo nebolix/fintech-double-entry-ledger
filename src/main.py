@@ -4,10 +4,20 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from src.api.v1 import accounts, health, holds, journal_entries, ledger, transfers
+from src.api.v1 import (
+    accounts,
+    api_keys,
+    events,
+    health,
+    holds,
+    journal_entries,
+    ledger,
+    transfers,
+)
 from src.core.database import engine
+from src.core.errors import LedgerError
 from src.core.observability import ObservabilityMiddleware, configure_logging
-from src.services.ledger_service import LedgerError
+from src.core.rate_limit import RateLimitMiddleware
 
 configure_logging()
 
@@ -19,6 +29,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Double-Entry Ledger API", version="0.1.0", lifespan=lifespan)
+app.add_middleware(RateLimitMiddleware)
 app.add_middleware(ObservabilityMiddleware)
 
 
@@ -35,3 +46,5 @@ app.include_router(transfers.router, prefix="/api/v1")
 app.include_router(journal_entries.router, prefix="/api/v1")
 app.include_router(holds.router, prefix="/api/v1")
 app.include_router(ledger.router, prefix="/api/v1")
+app.include_router(events.router, prefix="/api/v1")
+app.include_router(api_keys.router, prefix="/api/v1")

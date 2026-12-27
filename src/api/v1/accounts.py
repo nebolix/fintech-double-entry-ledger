@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.database import get_session
+from src.core.security import require_scope
 from src.schemas.ledger import (
     AccountBalance,
     AccountCreate,
@@ -18,13 +19,17 @@ router = APIRouter(prefix="/accounts", tags=["accounts"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
 
-@router.post("", response_model=AccountRead, status_code=201)
+@router.post(
+    "", response_model=AccountRead, status_code=201, dependencies=[Depends(require_scope("write"))]
+)
 async def create_account(data: AccountCreate, session: SessionDep) -> AccountRead:
     account = await ledger_service.create_account(session, data)
     return AccountRead.model_validate(account)
 
 
-@router.get("/{account_id}", response_model=AccountBalance)
+@router.get(
+    "/{account_id}", response_model=AccountBalance, dependencies=[Depends(require_scope("read"))]
+)
 async def read_account(account_id: uuid.UUID, session: SessionDep) -> AccountBalance:
     account = await ledger_service.get_account(session, account_id)
     balance = await ledger_service.get_balance(session, account_id)
@@ -37,7 +42,12 @@ async def read_account(account_id: uuid.UUID, session: SessionDep) -> AccountBal
     )
 
 
-@router.post("/{account_id}/checkpoints", response_model=BalanceCheckpointRead, status_code=201)
+@router.post(
+    "/{account_id}/checkpoints",
+    response_model=BalanceCheckpointRead,
+    status_code=201,
+    dependencies=[Depends(require_scope("write"))],
+)
 async def create_checkpoint(
     account_id: uuid.UUID,
     response: Response,
@@ -49,7 +59,11 @@ async def create_checkpoint(
     return checkpoint
 
 
-@router.get("/{account_id}/checkpoints", response_model=list[BalanceCheckpointRead])
+@router.get(
+    "/{account_id}/checkpoints",
+    response_model=list[BalanceCheckpointRead],
+    dependencies=[Depends(require_scope("read"))],
+)
 async def list_checkpoints(
     account_id: uuid.UUID,
     session: SessionDep,
@@ -58,7 +72,11 @@ async def list_checkpoints(
     return await ledger_service.list_balance_checkpoints(session, account_id, limit=limit)
 
 
-@router.get("/{account_id}/entries", response_model=AccountEntriesPage)
+@router.get(
+    "/{account_id}/entries",
+    response_model=AccountEntriesPage,
+    dependencies=[Depends(require_scope("read"))],
+)
 async def read_account_entries(
     account_id: uuid.UUID,
     session: SessionDep,

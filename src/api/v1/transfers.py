@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Header, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.database import get_session
+from src.core.security import require_scope
 from src.schemas.ledger import TransferCreate, TransferRead
 from src.services import ledger_service
 
@@ -11,7 +12,9 @@ router = APIRouter(prefix="/transfers", tags=["transfers"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
 
-@router.post("", response_model=TransferRead, status_code=201)
+@router.post(
+    "", response_model=TransferRead, status_code=201, dependencies=[Depends(require_scope("write"))]
+)
 async def create_transfer(
     data: TransferCreate,
     response: Response,
