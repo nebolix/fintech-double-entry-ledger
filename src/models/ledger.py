@@ -19,6 +19,7 @@ from sqlalchemy import (
     String,
     event,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.engine import Connection
@@ -63,9 +64,24 @@ class Account(Base):
 
 class JournalEntry(Base):
     __tablename__ = "journal_entries"
+    __table_args__ = (
+        CheckConstraint(
+            "reverses_entry_id IS NULL OR reverses_entry_id <> id",
+            name="ck_journal_entries_no_self_reversal",
+        ),
+        Index(
+            "uq_journal_entries_reverses_entry_id",
+            "reverses_entry_id",
+            unique=True,
+            postgresql_where=text("reverses_entry_id IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     description: Mapped[str] = mapped_column(String(500), default="")
+    reverses_entry_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("journal_entries.id"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -76,6 +92,7 @@ class LedgerLine(Base):
         CheckConstraint("direction IN ('DEBIT', 'CREDIT')", name="ck_ledger_lines_direction"),
         CheckConstraint("currency ~ '^[A-Z]{3}$'", name="ck_ledger_lines_currency_iso4217"),
         Index("ix_ledger_lines_account_id", "account_id"),
+        Index("ix_ledger_lines_account_id_id", "account_id", "id"),
         Index("ix_ledger_lines_entry_id", "entry_id"),
     )
 

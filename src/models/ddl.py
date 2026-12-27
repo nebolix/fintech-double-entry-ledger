@@ -3,6 +3,47 @@
 Shared by the SQLAlchemy metadata (tests) and the Alembic migration so both stay identical.
 """
 
+LEGACY_ASSERT_BALANCED_SQL = """
+    CREATE OR REPLACE FUNCTION ledger_assert_entry_balanced() RETURNS trigger AS $$
+    DECLARE
+        total_debit BIGINT;
+        total_credit BIGINT;
+    BEGIN
+        SELECT COALESCE(SUM(amount) FILTER (WHERE direction = 'DEBIT'), 0),
+               COALESCE(SUM(amount) FILTER (WHERE direction = 'CREDIT'), 0)
+          INTO total_debit, total_credit
+          FROM ledger_lines
+         WHERE entry_id = NEW.entry_id;
+        IF total_debit <> total_credit THEN
+            RAISE EXCEPTION USING
+                MESSAGE = 'unbalanced journal entry: debits <> credits',
+                ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN NULL;
+    END;
+    $$ LANGUAGE plpgsql
+    """
+
+ASSERT_BALANCED_SQL = """
+    CREATE OR REPLACE FUNCTION ledger_assert_entry_balanced() RETURNS trigger AS $$
+    BEGIN
+        IF EXISTS (
+            SELECT 1
+              FROM ledger_lines
+             WHERE entry_id = NEW.entry_id
+             GROUP BY currency
+            HAVING COALESCE(SUM(amount) FILTER (WHERE direction = 'DEBIT'), 0)
+                <> COALESCE(SUM(amount) FILTER (WHERE direction = 'CREDIT'), 0)
+        ) THEN
+            RAISE EXCEPTION USING
+                MESSAGE = 'unbalanced journal entry: debits <> credits',
+                ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN NULL;
+    END;
+    $$ LANGUAGE plpgsql
+    """
+
 CREATE_STATEMENTS: list[str] = [
     # 1. Append-only: ledger rows can never be updated or deleted.
     """
@@ -24,27 +65,8 @@ CREATE_STATEMENTS: list[str] = [
         BEFORE UPDATE OR DELETE ON ledger_lines
         FOR EACH ROW EXECUTE FUNCTION ledger_forbid_mutation()
     """,
-    # 2. Double entry: SUM(debits) == SUM(credits) per journal entry, checked at COMMIT.
-    """
-    CREATE OR REPLACE FUNCTION ledger_assert_entry_balanced() RETURNS trigger AS $$
-    DECLARE
-        total_debit BIGINT;
-        total_credit BIGINT;
-    BEGIN
-        SELECT COALESCE(SUM(amount) FILTER (WHERE direction = 'DEBIT'), 0),
-               COALESCE(SUM(amount) FILTER (WHERE direction = 'CREDIT'), 0)
-          INTO total_debit, total_credit
-          FROM ledger_lines
-         WHERE entry_id = NEW.entry_id;
-        IF total_debit <> total_credit THEN
-            RAISE EXCEPTION USING
-                MESSAGE = 'unbalanced journal entry: debits <> credits',
-                ERRCODE = 'integrity_constraint_violation';
-        END IF;
-        RETURN NULL;
-    END;
-    $$ LANGUAGE plpgsql
-    """,
+    # 2. Double entry: SUM(debits) == SUM(credits) per (entry, currency), checked at COMMIT.
+    ASSERT_BALANCED_SQL,
     """
     CREATE CONSTRAINT TRIGGER ledger_lines_entry_balanced
         AFTER INSERT ON ledger_lines
