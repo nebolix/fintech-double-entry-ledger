@@ -60,6 +60,16 @@ class HoldExpired(LedgerError):
     code = "hold_expired"
 
 
+class AccountFrozen(LedgerError):
+    status_code = 409
+    code = "account_frozen"
+
+
+class AccountClosed(LedgerError):
+    status_code = 409
+    code = "account_closed"
+
+
 class InvalidTransfer(LedgerError):
     status_code = 422
     code = "invalid_transfer"

@@ -41,6 +41,12 @@ class AccountKind(enum.StrEnum):
     SYSTEM = "SYSTEM"
 
 
+class AccountStatus(enum.StrEnum):
+    ACTIVE = "ACTIVE"
+    FROZEN = "FROZEN"
+    CLOSED = "CLOSED"
+
+
 class Direction(enum.StrEnum):
     DEBIT = "DEBIT"
     CREDIT = "CREDIT"
@@ -63,12 +69,18 @@ class Account(Base):
     __table_args__ = (
         CheckConstraint("currency ~ '^[A-Z]{3}$'", name="ck_accounts_currency_iso4217"),
         CheckConstraint("kind IN ('WALLET', 'SYSTEM')", name="ck_accounts_kind"),
+        CheckConstraint("status IN ('ACTIVE', 'FROZEN', 'CLOSED')", name="ck_accounts_status"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(255))
     currency: Mapped[str] = mapped_column(String(3))
     kind: Mapped[str] = mapped_column(String(16), default=AccountKind.WALLET.value)
+    status: Mapped[str] = mapped_column(
+        String(16),
+        default=AccountStatus.ACTIVE.value,
+        server_default=AccountStatus.ACTIVE.value,
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     @property
