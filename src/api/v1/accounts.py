@@ -1,11 +1,17 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.database import get_session
-from src.schemas.ledger import AccountBalance, AccountCreate, AccountEntriesPage, AccountRead
+from src.schemas.ledger import (
+    AccountBalance,
+    AccountCreate,
+    AccountEntriesPage,
+    AccountRead,
+    BalanceCheckpointRead,
+)
 from src.services import ledger_service
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
@@ -22,7 +28,34 @@ async def create_account(data: AccountCreate, session: SessionDep) -> AccountRea
 async def read_account(account_id: uuid.UUID, session: SessionDep) -> AccountBalance:
     account = await ledger_service.get_account(session, account_id)
     balance = await ledger_service.get_balance(session, account_id)
-    return AccountBalance(**AccountRead.model_validate(account).model_dump(), balance=balance)
+    held_amount = await ledger_service.get_held_amount(session, account_id)
+    return AccountBalance(
+        **AccountRead.model_validate(account).model_dump(),
+        balance=balance,
+        held_amount=held_amount,
+        available_balance=balance - held_amount,
+    )
+
+
+@router.post("/{account_id}/checkpoints", response_model=BalanceCheckpointRead, status_code=201)
+async def create_checkpoint(
+    account_id: uuid.UUID,
+    response: Response,
+    session: SessionDep,
+) -> BalanceCheckpointRead:
+    checkpoint, created = await ledger_service.create_balance_checkpoint(session, account_id)
+    if not created:
+        response.status_code = 200
+    return checkpoint
+
+
+@router.get("/{account_id}/checkpoints", response_model=list[BalanceCheckpointRead])
+async def list_checkpoints(
+    account_id: uuid.UUID,
+    session: SessionDep,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> list[BalanceCheckpointRead]:
+    return await ledger_service.list_balance_checkpoints(session, account_id, limit=limit)
 
 
 @router.get("/{account_id}/entries", response_model=AccountEntriesPage)
