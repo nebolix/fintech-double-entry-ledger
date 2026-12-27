@@ -17,6 +17,8 @@ A production-grade double-entry ledger built with **FastAPI, SQLAlchemy 2.0 (asy
 | Reconciliation & observability | Per-currency `/api/v1/ledger/trial-balance`, `X-Request-ID` + structured JSON access logs, zero-dependency Prometheus `/metrics`. |
 | Transactional outbox & webhooks | Atomic `outbox_events` emitted inside each mutation tx; `SKIP LOCKED` dispatcher with HMAC-SHA256 `X-Ledger-Signature`, backoff retries, and dead-lettering. |
 | Auth & rate limiting (opt-in) | SHA-256 hashed scoped API keys (`read`/`write`/`admin`) and token-bucket `RateLimitMiddleware` (`X-RateLimit-*`, `429`). |
+| Multi-currency FX & lifecycle | Atomic 4-leg integer-rate FX conversions via clearing accounts (`/api/v1/fx/conversions`) and `ACTIVE`/`FROZEN`/`CLOSED` account controls. |
+| Typed SDK & Explorer UI | Zero-extra-dependency async `LedgerClient` (`src/sdk`) and self-contained interactive Ledger Console at `/ui`. |
 | Idempotent mutations | Mandatory `Idempotency-Key` scoped per operation; replay returns the original response, different payload returns `422`. |
 | No float bugs | `BIGINT` minor units + ISO 4217 currency code. |
 
@@ -24,12 +26,13 @@ Design rationale: [ADR 0001](docs/adr/0001-append-only-ledger-over-mutable-balan
 [ADR 0002](docs/adr/0002-pessimistic-locking-and-idempotency.md),
 [ADR 0003](docs/adr/0003-multi-leg-reversals-and-cursor-pagination.md),
 [ADR 0004](docs/adr/0004-holds-checkpoints-and-observability.md),
-[ADR 0005](docs/adr/0005-transactional-outbox-auth-and-rate-limiting.md).
+[ADR 0005](docs/adr/0005-transactional-outbox-auth-and-rate-limiting.md),
+[ADR 0006](docs/adr/0006-fx-conversions-account-lifecycle-and-sdk.md).
 
 ## Run
 
 ```bash
-docker compose up --build        # API on http://localhost:8000 (docs at /docs)
+docker compose up --build        # API on http://localhost:8000 (/docs & Ledger Console at /ui)
 ```
 
 Optional security & throttling environment variables (see `.env.example`):
@@ -81,8 +84,10 @@ curl localhost:8000/api/v1/accounts/<alice>   # {"balance": ..., "held_amount": 
 
 | Endpoint | Description |
 |---|---|
+| `GET /api/v1/accounts` | List accounts with batched derived balances (`currency`, `kind`, `status`) |
 | `POST /api/v1/accounts` | Create account (`WALLET` or `SYSTEM`) |
 | `GET /api/v1/accounts/{id}` | Account with derived `balance`, `held_amount`, `available_balance` |
+| `PATCH /api/v1/accounts/{id}/status` | Transition account status (`ACTIVE` / `FROZEN` / `CLOSED`, `admin`) |
 | `GET /api/v1/accounts/{id}/entries` | Keyset cursor-paginated account statement (`limit`, `cursor`) |
 | `POST /api/v1/accounts/{id}/checkpoints` | Append immutable balance checkpoint at latest ledger line |
 | `GET /api/v1/accounts/{id}/checkpoints` | List balance checkpoints (newest first) |
@@ -94,18 +99,33 @@ curl localhost:8000/api/v1/accounts/<alice>   # {"balance": ..., "held_amount": 
 | `GET /api/v1/holds/{id}` | Read hold state |
 | `POST /api/v1/holds/{id}/capture` | Full or partial capture into journal entry (requires `Idempotency-Key`) |
 | `POST /api/v1/holds/{id}/void` | Release active hold (requires `Idempotency-Key`) |
+| `POST /api/v1/fx/conversions` | Atomic 4-leg integer-rate FX conversion (requires `Idempotency-Key`) |
 | `GET /api/v1/ledger/trial-balance` | Per-currency reconciliation & active hold totals |
+| `POST /api/v1/ledger/maintenance/prune-idempotency-keys` | Prune aged idempotency records (`admin`) |
 | `GET /api/v1/events` | Cursor-paginated transactional outbox events (`status`, `event_type`) |
 | `POST /api/v1/events/dispatch` | Drain pending outbox events with `SKIP LOCKED` (`admin`) |
 | `POST / GET /api/v1/webhooks` | Register (secret shown once) and list webhook endpoints |
 | `DELETE /api/v1/webhooks/{id}` | Deactivate webhook endpoint (`admin`) |
 | `POST / GET /api/v1/api-keys` | Issue (raw key shown once) and list scoped API keys (`admin`) |
 | `DELETE /api/v1/api-keys/{id}` | Revoke API key (`admin`) |
+| `GET /ui` | Interactive Ledger Explorer Web Console (zero external deps) |
 | `GET /health` | Liveness + DB check |
 | `GET /metrics` | Prometheus text exposition metrics |
 
+## Python SDK
+
+```python
+from src.sdk import LedgerClient
+
+async with LedgerClient("http://localhost:8000", api_key="ldgr_...") as sdk:
+    usd = await sdk.create_account("alice-usd", "USD")
+    eur = await sdk.create_account("alice-eur", "EUR")
+    fx = await sdk.convert_fx(usd.id, eur.id, 10_000, rate_numerator=92, rate_denominator=100)
+    print(fx.target_amount, (await sdk.get_trial_balance()).balanced)
+```
+
 Errors: `401 unauthorized`, `403 forbidden`, `404 account_not_found | entry_not_found | hold_not_found | webhook_not_found | api_key_not_found`,
-`409 entry_already_reversed | hold_not_active | hold_expired`,
+`409 account_frozen | account_closed | entry_already_reversed | hold_not_active | hold_expired`,
 `422 insufficient_funds | invalid_transfer | idempotency_key_reuse`,
 `429 rate_limit_exceeded`.
 
