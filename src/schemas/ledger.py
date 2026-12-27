@@ -4,7 +4,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from src.models.ledger import Direction
+from src.models.ledger import AccountStatus, Direction
 
 CurrencyCode = Annotated[str, Field(pattern=r"^[A-Z]{3}$", description="ISO 4217 code")]
 MinorUnits = Annotated[int, Field(gt=0, le=10**15, description="Amount in minor units")]
@@ -23,6 +23,7 @@ class AccountRead(BaseModel):
     name: str
     currency: str
     kind: str
+    status: str = "ACTIVE"
     created_at: datetime
 
 
@@ -242,3 +243,39 @@ class ApiKeyRead(BaseModel):
 
 class ApiKeyCreatedRead(ApiKeyRead):
     raw_key: str
+
+
+class AccountStatusUpdate(BaseModel):
+    status: AccountStatus
+
+
+class FxConversionCreate(BaseModel):
+    from_account_id: uuid.UUID
+    to_account_id: uuid.UUID
+    source_amount: MinorUnits
+    rate_numerator: int = Field(gt=0, le=10**12, description="Integer FX rate numerator")
+    rate_denominator: int = Field(gt=0, le=10**12, description="Integer FX rate denominator")
+    source_clearing_account_id: uuid.UUID | None = None
+    target_clearing_account_id: uuid.UUID | None = None
+    description: str = Field(default="", max_length=500)
+
+
+class FxConversionRead(BaseModel):
+    entry_id: uuid.UUID
+    from_account_id: uuid.UUID
+    to_account_id: uuid.UUID
+    source_clearing_account_id: uuid.UUID
+    target_clearing_account_id: uuid.UUID
+    source_amount: int
+    source_currency: str
+    target_amount: int
+    target_currency: str
+    rate_numerator: int
+    rate_denominator: int
+    description: str
+    created_at: datetime
+
+
+class PruneIdempotencyResult(BaseModel):
+    deleted: int
+    cutoff: datetime
