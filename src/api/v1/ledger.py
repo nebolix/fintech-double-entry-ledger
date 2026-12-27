@@ -5,8 +5,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.database import get_session
 from src.core.security import require_scope
-from src.schemas.ledger import PruneIdempotencyResult, TrialBalanceRead
+from src.schemas.ledger import PruneIdempotencyResult, ReconciliationReport, TrialBalanceRead
 from src.services import ledger_service
+from src.services.reconciliation import run_reconciliation
 
 router = APIRouter(prefix="/ledger", tags=["ledger"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
@@ -31,3 +32,12 @@ async def prune_idempotency(
     older_than_hours: Annotated[int, Query(ge=0, le=8760)] = 24,
 ) -> PruneIdempotencyResult:
     return await ledger_service.prune_idempotency_keys(session, older_than_hours=older_than_hours)
+
+
+@router.get(
+    "/reconcile",
+    response_model=ReconciliationReport,
+    dependencies=[Depends(require_scope("admin"))],
+)
+async def reconcile_ledger(session: SessionDep) -> ReconciliationReport:
+    return await run_reconciliation(session)

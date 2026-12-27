@@ -279,3 +279,13 @@ class FxConversionRead(BaseModel):
 class PruneIdempotencyResult(BaseModel):
     deleted: int
     cutoff: datetime
+
+
+class ReconciliationReport(BaseModel):
+    ok: bool
+    entry_balance_violations: int
+    negative_wallet_balances: int
+    negative_available_balances: int
+    checkpoint_drift_count: int
+    double_reversal_count: int
+    checked_at: datetime
