@@ -28,6 +28,8 @@ class AccountRead(BaseModel):
 
 class AccountBalance(AccountRead):
     balance: int = Field(description="Derived: SUM(credits) - SUM(debits), minor units")
+    held_amount: int = Field(default=0, description="Active uncaptured holds, minor units")
+    available_balance: int = Field(description="balance - held_amount, minor units")
 
 
 class TransferCreate(BaseModel):
@@ -100,3 +102,62 @@ class AccountEntriesPage(BaseModel):
     currency: str
     items: list[AccountEntryItem]
     next_cursor: int | None
+
+
+class HoldCreate(BaseModel):
+    account_id: uuid.UUID
+    amount: MinorUnits
+    currency: CurrencyCode
+    description: str = Field(default="", max_length=500)
+    expires_in_seconds: int | None = Field(default=None, ge=1, le=2_592_000)
+
+
+class HoldCaptureCreate(BaseModel):
+    to_account_id: uuid.UUID
+    amount: MinorUnits | None = Field(
+        default=None,
+        description="Partial capture amount; defaults to full hold amount",
+    )
+    description: str | None = Field(default=None, max_length=500)
+
+
+class HoldRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    account_id: uuid.UUID
+    currency: str
+    amount: int
+    captured_amount: int
+    status: str
+    description: str
+    capture_entry_id: uuid.UUID | None
+    expires_at: datetime | None
+    created_at: datetime
+    settled_at: datetime | None
+
+
+class BalanceCheckpointRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    account_id: uuid.UUID
+    through_line_id: int
+    balance: int
+    created_at: datetime
+
+
+class CurrencyTrialBalance(BaseModel):
+    currency: str
+    total_debits: int
+    total_credits: int
+    imbalance: int
+    balanced: bool
+    line_count: int
+    entry_count: int
+    active_holds_total: int
+
+
+class TrialBalanceRead(BaseModel):
+    balanced: bool
+    currencies: list[CurrencyTrialBalance]
