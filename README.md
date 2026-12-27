@@ -15,19 +15,26 @@ A production-grade double-entry ledger built with **FastAPI, SQLAlchemy 2.0 (asy
 | Two-phase holds | Reserve funds without posting ledger lines (`available_balance = balance - held_amount`); full/partial capture settles atomically, void/expiry releases funds. |
 | Immutable checkpoints | Append-only `balance_checkpoints` accelerate balance reads (`latest_checkpoint + delta`) without mutable balance counters. |
 | Reconciliation & observability | Per-currency `/api/v1/ledger/trial-balance`, `X-Request-ID` + structured JSON access logs, zero-dependency Prometheus `/metrics`. |
+| Transactional outbox & webhooks | Atomic `outbox_events` emitted inside each mutation tx; `SKIP LOCKED` dispatcher with HMAC-SHA256 `X-Ledger-Signature`, backoff retries, and dead-lettering. |
+| Auth & rate limiting (opt-in) | SHA-256 hashed scoped API keys (`read`/`write`/`admin`) and token-bucket `RateLimitMiddleware` (`X-RateLimit-*`, `429`). |
 | Idempotent mutations | Mandatory `Idempotency-Key` scoped per operation; replay returns the original response, different payload returns `422`. |
 | No float bugs | `BIGINT` minor units + ISO 4217 currency code. |
 
 Design rationale: [ADR 0001](docs/adr/0001-append-only-ledger-over-mutable-balance.md),
 [ADR 0002](docs/adr/0002-pessimistic-locking-and-idempotency.md),
 [ADR 0003](docs/adr/0003-multi-leg-reversals-and-cursor-pagination.md),
-[ADR 0004](docs/adr/0004-holds-checkpoints-and-observability.md).
+[ADR 0004](docs/adr/0004-holds-checkpoints-and-observability.md),
+[ADR 0005](docs/adr/0005-transactional-outbox-auth-and-rate-limiting.md).
 
 ## Run
 
 ```bash
 docker compose up --build        # API on http://localhost:8000 (docs at /docs)
 ```
+
+Optional security & throttling environment variables (see `.env.example`):
+`AUTH_ENABLED=true`, `BOOTSTRAP_ADMIN_KEY=<secret>`, `RATE_LIMIT_ENABLED=true`,
+`RATE_LIMIT_RPM=120`, `RATE_LIMIT_BURST=30`, `OUTBOX_MAX_ATTEMPTS=5`.
 
 ## API
 
@@ -88,12 +95,19 @@ curl localhost:8000/api/v1/accounts/<alice>   # {"balance": ..., "held_amount": 
 | `POST /api/v1/holds/{id}/capture` | Full or partial capture into journal entry (requires `Idempotency-Key`) |
 | `POST /api/v1/holds/{id}/void` | Release active hold (requires `Idempotency-Key`) |
 | `GET /api/v1/ledger/trial-balance` | Per-currency reconciliation & active hold totals |
+| `GET /api/v1/events` | Cursor-paginated transactional outbox events (`status`, `event_type`) |
+| `POST /api/v1/events/dispatch` | Drain pending outbox events with `SKIP LOCKED` (`admin`) |
+| `POST / GET /api/v1/webhooks` | Register (secret shown once) and list webhook endpoints |
+| `DELETE /api/v1/webhooks/{id}` | Deactivate webhook endpoint (`admin`) |
+| `POST / GET /api/v1/api-keys` | Issue (raw key shown once) and list scoped API keys (`admin`) |
+| `DELETE /api/v1/api-keys/{id}` | Revoke API key (`admin`) |
 | `GET /health` | Liveness + DB check |
 | `GET /metrics` | Prometheus text exposition metrics |
 
-Errors: `404 account_not_found | entry_not_found | hold_not_found`,
+Errors: `401 unauthorized`, `403 forbidden`, `404 account_not_found | entry_not_found | hold_not_found | webhook_not_found | api_key_not_found`,
 `409 entry_already_reversed | hold_not_active | hold_expired`,
-`422 insufficient_funds | invalid_transfer | idempotency_key_reuse`.
+`422 insufficient_funds | invalid_transfer | idempotency_key_reuse`,
+`429 rate_limit_exceeded`.
 
 ## Tests & Benchmark
 
@@ -116,7 +130,8 @@ python scripts/benchmark.py --accounts 10 --transfers 200 --concurrency 20
 20 concurrent requests with one idempotency key (executes once), 60 opposing transfers
 (no deadlock, money conserved), 20 concurrent reversals of the same entry (exactly 1 succeeds),
 10 reversals racing 10 full-balance spends (no overdraft), 25 concurrent holds against one wallet
-(exactly 10 succeed), and 10 captures racing 10 voids on one hold (exactly 1 settles).
+(exactly 10 succeed), 10 captures racing 10 voids on one hold (exactly 1 settles), and
+5 concurrent `SKIP LOCKED` outbox workers over 10 events (zero duplicate deliveries).
 
 ## Layout
 
