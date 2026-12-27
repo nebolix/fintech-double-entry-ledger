@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from src.api.v1 import accounts, health, transfers
+from src.api.v1 import accounts, health, journal_entries, transfers
 from src.core.database import engine
 from src.services.ledger_service import LedgerError
 
@@ -28,3 +28,4 @@ async def ledger_error_handler(_: Request, exc: LedgerError) -> JSONResponse:
 app.include_router(health.router)
 app.include_router(accounts.router, prefix="/api/v1")
 app.include_router(transfers.router, prefix="/api/v1")
+app.include_router(journal_entries.router, prefix="/api/v1")
