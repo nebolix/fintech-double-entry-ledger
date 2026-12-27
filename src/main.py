@@ -18,6 +18,7 @@ from src.api.v1 import (
 )
 from src.core.database import engine
 from src.core.errors import LedgerError
+from src.core.hardening import SecurityHeadersAndSizeMiddleware
 from src.core.observability import ObservabilityMiddleware, configure_logging
 from src.core.rate_limit import RateLimitMiddleware
 
@@ -30,7 +31,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     await engine.dispose()
 
 
-app = FastAPI(title="Double-Entry Ledger API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Double-Entry Ledger API", version="1.0.0", lifespan=lifespan)
+app.add_middleware(SecurityHeadersAndSizeMiddleware)
 app.add_middleware(RateLimitMiddleware)
 app.add_middleware(ObservabilityMiddleware)
 

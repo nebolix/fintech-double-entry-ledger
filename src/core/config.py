@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     rate_limit_rpm: int = 120
     rate_limit_burst: int = 30
     outbox_max_attempts: int = 5
+    # HTTP hardening & background worker
+    max_request_body_bytes: int = 1_048_576
+    outbox_poll_interval_seconds: float = 1.0
+    outbox_batch_size: int = 50
 
 
 @lru_cache
