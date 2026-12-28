@@ -15,8 +15,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import get_settings
-from src.core.errors import WebhookNotFound
+from src.core.crypto import decrypt_secret, encrypt_secret
+from src.core.errors import InvalidWebhookUrl, WebhookNotFound
 from src.core.observability import metrics
+from src.core.ssrf import HostResolver, validate_webhook_url
+from src.core.tenancy import get_current_tenant_id, set_session_tenant
+from src.core.tracing import current_traceparent, format_traceparent, new_span_id, new_trace_id
 from src.models.ledger import OutboxEvent, OutboxStatus, WebhookEndpoint
 from src.schemas.ledger import (
     DispatchSummary,
@@ -67,9 +71,13 @@ def enqueue_event(
     event_type: str,
     aggregate_id: uuid.UUID,
     payload: dict[str, Any],
+    *,
+    tenant_id: str | None = None,
 ) -> OutboxEvent:
     """Attach an outbox event to the caller's open transaction (no commit)."""
+    tid = tenant_id if tenant_id is not None else get_current_tenant_id()
     event = OutboxEvent(
+        tenant_id=tid,
         event_type=event_type,
         aggregate_id=aggregate_id,
         payload=payload,
@@ -86,7 +94,8 @@ async def list_events(
     status: str | None = None,
     event_type: str | None = None,
 ) -> OutboxEventsPage:
-    stmt = select(OutboxEvent)
+    tid = await set_session_tenant(session)
+    stmt = select(OutboxEvent).where(OutboxEvent.tenant_id == tid)
     if cursor is not None:
         stmt = stmt.where(OutboxEvent.id < cursor)
     if status is not None:
@@ -102,11 +111,20 @@ async def list_events(
     return OutboxEventsPage(items=items, next_cursor=next_cursor)
 
 
-async def create_webhook(session: AsyncSession, data: WebhookCreate) -> WebhookCreatedRead:
+async def create_webhook(
+    session: AsyncSession,
+    data: WebhookCreate,
+    *,
+    resolver: HostResolver | None = None,
+) -> WebhookCreatedRead:
+    await validate_webhook_url(data.url, resolver=resolver)
+    tid = await set_session_tenant(session)
     secret = data.signing_secret or f"whsec_{secrets.token_hex(24)}"
+    stored_secret = encrypt_secret(secret)
     row = WebhookEndpoint(
+        tenant_id=tid,
         url=data.url,
-        signing_secret=secret,
+        signing_secret=stored_secret,
         event_types=sorted(set(data.event_types)),
     )
     session.add(row)
@@ -119,8 +137,15 @@ async def create_webhook(session: AsyncSession, data: WebhookCreate) -> WebhookC
 
 
 async def list_webhooks(session: AsyncSession) -> list[WebhookRead]:
+    tid = await set_session_tenant(session)
     rows = (
-        (await session.execute(select(WebhookEndpoint).order_by(WebhookEndpoint.created_at.desc())))
+        (
+            await session.execute(
+                select(WebhookEndpoint)
+                .where(WebhookEndpoint.tenant_id == tid)
+                .order_by(WebhookEndpoint.created_at.desc())
+            )
+        )
         .scalars()
         .all()
     )
@@ -128,7 +153,15 @@ async def list_webhooks(session: AsyncSession) -> list[WebhookRead]:
 
 
 async def delete_webhook(session: AsyncSession, webhook_id: uuid.UUID) -> WebhookRead:
-    row = await session.get(WebhookEndpoint, webhook_id)
+    tid = await set_session_tenant(session)
+    row = (
+        await session.execute(
+            select(WebhookEndpoint).where(
+                WebhookEndpoint.id == webhook_id,
+                WebhookEndpoint.tenant_id == tid,
+            )
+        )
+    ).scalar_one_or_none()
     if row is None:
         raise WebhookNotFound(f"webhook {webhook_id} not found")
     if row.is_active:
@@ -139,7 +172,7 @@ async def delete_webhook(session: AsyncSession, webhook_id: uuid.UUID) -> Webhoo
 
 
 async def _default_sender(url: str, headers: dict[str, str], body: bytes) -> int:
-    async with httpx.AsyncClient(timeout=5.0) as client:
+    async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
         response = await client.post(url, content=body, headers=headers)
         return response.status_code
 
@@ -150,6 +183,8 @@ async def dispatch_pending_events(
     batch_size: int = 50,
     max_attempts: int | None = None,
     sender: WebhookSender | None = None,
+    tenant_id: str | None = None,
+    resolver: HostResolver | None = None,
 ) -> DispatchSummary:
     """Claim due pending outbox events with SKIP LOCKED and deliver to active webhooks."""
     limit_attempts = (
@@ -159,26 +194,24 @@ async def dispatch_pending_events(
     delivered = 0
     retried = 0
     dead_lettered = 0
+    url_check_cache: dict[str, str | None] = {}
 
     async with session.begin():
-        webhooks = list(
-            (
-                await session.execute(
-                    select(WebhookEndpoint).where(WebhookEndpoint.is_active.is_(True))
-                )
-            )
-            .scalars()
-            .all()
+        wh_stmt = select(WebhookEndpoint).where(WebhookEndpoint.is_active.is_(True))
+        ev_stmt = select(OutboxEvent).where(
+            OutboxEvent.status == OutboxStatus.PENDING.value,
+            OutboxEvent.next_attempt_at <= func.now(),
         )
+        if tenant_id is not None:
+            await set_session_tenant(session, tenant_id)
+            wh_stmt = wh_stmt.where(WebhookEndpoint.tenant_id == tenant_id)
+            ev_stmt = ev_stmt.where(OutboxEvent.tenant_id == tenant_id)
+
+        webhooks = list((await session.execute(wh_stmt)).scalars().all())
         events = list(
             (
                 await session.execute(
-                    select(OutboxEvent)
-                    .where(
-                        OutboxEvent.status == OutboxStatus.PENDING.value,
-                        OutboxEvent.next_attempt_at <= func.now(),
-                    )
-                    .order_by(OutboxEvent.id.asc())
+                    ev_stmt.order_by(OutboxEvent.id.asc())
                     .limit(batch_size)
                     .with_for_update(skip_locked=True)
                 )
@@ -188,10 +221,14 @@ async def dispatch_pending_events(
         )
         now = datetime.now(UTC)
         now_ts = int(now.timestamp())
+        traceparent = current_traceparent() or format_traceparent(new_trace_id(), new_span_id())
 
         for event in events:
             matching = [
-                wh for wh in webhooks if not wh.event_types or event.event_type in wh.event_types
+                wh
+                for wh in webhooks
+                if wh.tenant_id == event.tenant_id
+                and (not wh.event_types or event.event_type in wh.event_types)
             ]
             if not matching:
                 event.status = OutboxStatus.DELIVERED.value
@@ -203,6 +240,7 @@ async def dispatch_pending_events(
 
             envelope = {
                 "id": event.id,
+                "tenant_id": event.tenant_id,
                 "type": event.event_type,
                 "aggregate_id": str(event.aggregate_id),
                 "data": event.payload,
@@ -213,11 +251,32 @@ async def dispatch_pending_events(
             last_err: str | None = None
             all_ok = True
             for wh in matching:
+                if wh.url not in url_check_cache:
+                    try:
+                        await validate_webhook_url(wh.url, resolver=resolver)
+                        url_check_cache[wh.url] = None
+                    except InvalidWebhookUrl as exc:
+                        url_check_cache[wh.url] = f"SSRF blocked: {exc.message}"
+                ssrf_err = url_check_cache[wh.url]
+                if ssrf_err is not None:
+                    all_ok = False
+                    last_err = ssrf_err
+                    continue
+
+                try:
+                    plain_secret = decrypt_secret(wh.signing_secret)
+                except Exception as exc:  # noqa: BLE001
+                    all_ok = False
+                    last_err = f"SecretDecryptError: {exc}"
+                    continue
+
                 headers = {
                     "Content-Type": "application/json",
                     "X-Ledger-Event-Id": str(event.id),
                     "X-Ledger-Event-Type": event.event_type,
-                    "X-Ledger-Signature": sign_webhook_payload(wh.signing_secret, now_ts, raw_body),
+                    "X-Ledger-Tenant-ID": event.tenant_id,
+                    "X-Ledger-Signature": sign_webhook_payload(plain_secret, now_ts, raw_body),
+                    "traceparent": traceparent,
                 }
                 try:
                     status_code = await deliver(wh.url, headers, raw_body)
