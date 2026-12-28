@@ -19,8 +19,12 @@ A production-grade double-entry ledger built with **FastAPI, SQLAlchemy 2.0 (asy
 | Auth & rate limiting (opt-in) | SHA-256 hashed scoped API keys (`read`/`write`/`admin`) and token-bucket `RateLimitMiddleware` (`X-RateLimit-*`, `429`). |
 | Multi-currency FX & lifecycle | Atomic 4-leg integer-rate FX conversions via clearing accounts (`/api/v1/fx/conversions`) and `ACTIVE`/`FROZEN`/`CLOSED` account controls. |
 | Typed SDK & Explorer UI | Zero-extra-dependency async `LedgerClient` (`src/sdk`) and self-contained interactive Ledger Console at `/ui`. |
-| Production hardening & worker | Security headers + `MAX_REQUEST_BODY_BYTES` (`413`), graceful `src/worker.py` outbox drainer, and 5-invariant reconciliation CLI/API. |
-| Idempotent mutations | Mandatory `Idempotency-Key` scoped per operation; replay returns the original response, different payload returns `422`. |
+| Production hardening & worker | Security headers + `MAX_REQUEST_BODY_BYTES` (`413`), graceful `src/worker.py` outbox drainer, and 6-invariant reconciliation CLI/API. |
+| Multi-tenant isolation & RLS | `X-Tenant-ID` scoping (default `"default"`), tenant-bound API keys, composite `(tenant_id, key)` idempotency, and PostgreSQL `FORCE ROW LEVEL SECURITY` policies (migration `0006`). |
+| Webhook SSRF & encryption | Registration + dispatch DNS/IP validation blocking private/metadata targets, disabled redirects, and optional Encrypt-then-MAC (`enc:v1:...`) signing-secret encryption at rest. |
+| Point-in-time & CSV statements | `?as_of=<ISO-8601>` historical balances/holds and RFC 4180 `/statement.csv` export with running balances and CSV formula-injection neutralization. |
+| Multi-replica scale & tracing | Optional Redis Lua rate limiter with fallback, `READ_DATABASE_URL` read-replica routing, W3C `traceparent` + optional OTLP/HTTP JSON export, Grafana dashboard, and K8s manifests. |
+| Idempotent mutations | Mandatory `Idempotency-Key` scoped per `(tenant_id, operation)`; replay returns the original response, different payload returns `422`. |
 | No float bugs | `BIGINT` minor units + ISO 4217 currency code. |
 
 Design rationale: [ADR 0001](docs/adr/0001-append-only-ledger-over-mutable-balance.md),
@@ -28,7 +32,8 @@ Design rationale: [ADR 0001](docs/adr/0001-append-only-ledger-over-mutable-balan
 [ADR 0003](docs/adr/0003-multi-leg-reversals-and-cursor-pagination.md),
 [ADR 0004](docs/adr/0004-holds-checkpoints-and-observability.md),
 [ADR 0005](docs/adr/0005-transactional-outbox-auth-and-rate-limiting.md),
-[ADR 0006](docs/adr/0006-fx-conversions-account-lifecycle-and-sdk.md).
+[ADR 0006](docs/adr/0006-fx-conversions-account-lifecycle-and-sdk.md),
+[ADR 0007](docs/adr/0007-enterprise-scale-security-and-multi-tenancy.md).
 
 ## Run
 
@@ -95,7 +100,8 @@ curl localhost:8000/api/v1/accounts/<alice>   # {"balance": ..., "held_amount": 
 |---|---|
 | `GET /api/v1/accounts` | List accounts with batched derived balances (`currency`, `kind`, `status`) |
 | `POST /api/v1/accounts` | Create account (`WALLET` or `SYSTEM`) |
-| `GET /api/v1/accounts/{id}` | Account with derived `balance`, `held_amount`, `available_balance` |
+| `GET /api/v1/accounts/{id}` | Account with derived `balance`, `held_amount`, `available_balance` (supports `?as_of=<ISO-8601>`) |
+| `GET /api/v1/accounts/{id}/statement.csv` | RFC 4180 CSV statement export with running balances (`from`, `to`, formula-safe) |
 | `PATCH /api/v1/accounts/{id}/status` | Transition account status (`ACTIVE` / `FROZEN` / `CLOSED`, `admin`) |
 | `GET /api/v1/accounts/{id}/entries` | Keyset cursor-paginated account statement (`limit`, `cursor`) |
 | `POST /api/v1/accounts/{id}/checkpoints` | Append immutable balance checkpoint at latest ledger line |
@@ -110,7 +116,7 @@ curl localhost:8000/api/v1/accounts/<alice>   # {"balance": ..., "held_amount": 
 | `POST /api/v1/holds/{id}/void` | Release active hold (requires `Idempotency-Key`) |
 | `POST /api/v1/fx/conversions` | Atomic 4-leg integer-rate FX conversion (requires `Idempotency-Key`) |
 | `GET /api/v1/ledger/trial-balance` | Per-currency reconciliation & active hold totals |
-| `GET /api/v1/ledger/reconcile` | Independent 5-invariant database audit (`admin`) |
+| `GET /api/v1/ledger/reconcile` | Independent 6-invariant database audit including cross-tenant checks (`admin`) |
 | `POST /api/v1/ledger/maintenance/prune-idempotency-keys` | Prune aged idempotency records (`admin`) |
 | `GET /api/v1/events` | Cursor-paginated transactional outbox events (`status`, `event_type`) |
 | `POST /api/v1/events/dispatch` | Drain pending outbox events with `SKIP LOCKED` (`admin`) |

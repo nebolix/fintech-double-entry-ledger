@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-28
+
+### Added
+- **Multi-Tenant Isolation & PostgreSQL RLS**: `tenant_id` scoping across all ledger tables, composite `(tenant_id, key)` idempotency primary key, `X-Tenant-ID` header validation (default `"default"` for backwards compatibility), tenant-bound API keys, Alembic migration `0006` with `ENABLE` + `FORCE ROW LEVEL SECURITY` policies, and a 6th cross-tenant reconciliation invariant (ADR 0007).
+- **Webhook SSRF Protection & Encryption at Rest**: DNS/IP validation rejecting private, loopback, link-local, multicast, reserved, unspecified, non-global, and IPv4-mapped addresses at both registration and dispatch time (mitigating DNS rebinding), disabled redirects on outbound delivery, and zero-dependency Encrypt-then-MAC (`enc:v1:...`) encryption for `webhook_endpoints.signing_secret` via `WEBHOOK_SECRET_ENCRYPTION_KEY`.
+- **Point-in-Time Balances & CSV Statements**: `?as_of=<ISO-8601>` historical balance/hold derivation on `GET /api/v1/accounts/{id}` and RFC 4180 `GET /api/v1/accounts/{id}/statement.csv` export with opening/running balances and OWASP CSV formula-injection neutralization.
+- **Multi-Replica Scaling Architecture**: zero-dependency async Redis RESP2 + Lua token-bucket rate limiter (`RATE_LIMIT_BACKEND=redis`) with automatic in-memory fallback, optional `READ_DATABASE_URL` read-replica routing for read-heavy endpoints, `redis:7-alpine` in `docker-compose.yml`, batch checkpoint CLI (`scripts/checkpoint_all.py`), and `docs/sql/partitioning_guide.sql`.
+- **OpenTelemetry Tracing, Grafana & Kubernetes**: W3C `traceparent` propagation across HTTP, worker logs, and webhooks; optional async OTLP/HTTP JSON span exporter (`OTEL_EXPORTER_OTLP_ENDPOINT`); `deploy/grafana/ledger-dashboard.json`; and `deploy/k8s/` manifests (API, worker, Service, HPA, reconciliation CronJob).
+
 ## [1.0.0] - 2026-12-27
 
 ### Added

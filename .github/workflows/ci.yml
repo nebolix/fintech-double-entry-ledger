@@ -40,3 +40,4 @@ jobs:
       - run: alembic upgrade head
       - run: pytest
       - run: python scripts/reconcile.py
+      - run: python scripts/checkpoint_all.py
