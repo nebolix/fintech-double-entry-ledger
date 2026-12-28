@@ -92,3 +92,42 @@ DROP_STATEMENTS: list[str] = [
     "DROP FUNCTION IF EXISTS ledger_assert_entry_balanced()",
     "DROP FUNCTION IF EXISTS ledger_forbid_mutation()",
 ]
+
+# Multi-tenant Row-Level Security (applied in migration 0006 and metadata after_create).
+RLS_TABLES: tuple[str, ...] = (
+    "accounts",
+    "journal_entries",
+    "ledger_lines",
+    "holds",
+    "balance_checkpoints",
+    "outbox_events",
+    "webhook_endpoints",
+    "idempotency_keys",
+)
+
+_RLS_TENANT_EXPR = (
+    "tenant_id = COALESCE(NULLIF(current_setting('app.tenant_id', true), ''), 'default')"
+)
+
+RLS_ENABLE_STATEMENTS: list[str] = [
+    stmt
+    for table in RLS_TABLES
+    for stmt in (
+        f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY",
+        f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY",
+        f"DROP POLICY IF EXISTS tenant_isolation ON {table}",
+        f"CREATE POLICY tenant_isolation ON {table}"
+        f" USING ({_RLS_TENANT_EXPR})"
+        f" WITH CHECK ({_RLS_TENANT_EXPR})",
+    )
+]
+
+RLS_DROP_STATEMENTS: list[str] = [
+    stmt
+    for table in RLS_TABLES
+    for stmt in (
+        f"DROP POLICY IF EXISTS tenant_isolation ON {table}",
+        f"ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY",
+        f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY",
+    )
+]

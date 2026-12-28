@@ -27,7 +27,11 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from src.models.ddl import CHECKPOINT_APPEND_ONLY_TRIGGER_SQL, CREATE_STATEMENTS
+from src.models.ddl import (
+    CHECKPOINT_APPEND_ONLY_TRIGGER_SQL,
+    CREATE_STATEMENTS,
+    RLS_ENABLE_STATEMENTS,
+)
 
 
 class Base(DeclarativeBase):
@@ -70,9 +74,11 @@ class Account(Base):
         CheckConstraint("currency ~ '^[A-Z]{3}$'", name="ck_accounts_currency_iso4217"),
         CheckConstraint("kind IN ('WALLET', 'SYSTEM')", name="ck_accounts_kind"),
         CheckConstraint("status IN ('ACTIVE', 'FROZEN', 'CLOSED')", name="ck_accounts_status"),
+        Index("ix_accounts_tenant_id", "tenant_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(64), default="default", server_default="default")
     name: Mapped[str] = mapped_column(String(255))
     currency: Mapped[str] = mapped_column(String(3))
     kind: Mapped[str] = mapped_column(String(16), default=AccountKind.WALLET.value)
@@ -101,9 +107,11 @@ class JournalEntry(Base):
             unique=True,
             postgresql_where=text("reverses_entry_id IS NOT NULL"),
         ),
+        Index("ix_journal_entries_tenant_id", "tenant_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(64), default="default", server_default="default")
     description: Mapped[str] = mapped_column(String(500), default="")
     reverses_entry_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("journal_entries.id"), nullable=True
@@ -120,9 +128,11 @@ class LedgerLine(Base):
         Index("ix_ledger_lines_account_id", "account_id"),
         Index("ix_ledger_lines_account_id_id", "account_id", "id"),
         Index("ix_ledger_lines_entry_id", "entry_id"),
+        Index("ix_ledger_lines_tenant_id", "tenant_id"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), default="default", server_default="default")
     entry_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("journal_entries.id"))
     account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
     direction: Mapped[str] = mapped_column(String(6))
@@ -133,7 +143,11 @@ class LedgerLine(Base):
 
 class IdempotencyKey(Base):
     __tablename__ = "idempotency_keys"
+    __table_args__ = (Index("ix_idempotency_keys_tenant_id", "tenant_id"),)
 
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default="default", server_default="default"
+    )
     key: Mapped[str] = mapped_column(String(255), primary_key=True)
     request_hash: Mapped[str] = mapped_column(String(64))
     response_body: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
@@ -155,9 +169,11 @@ class Hold(Base):
             "account_id",
             postgresql_where=text("status = 'ACTIVE'"),
         ),
+        Index("ix_holds_tenant_id", "tenant_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(64), default="default", server_default="default")
     account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
     currency: Mapped[str] = mapped_column(String(3))
     amount: Mapped[int] = mapped_column(BigInteger)
@@ -181,9 +197,11 @@ class BalanceCheckpoint(Base):
             "through_line_id",
             unique=True,
         ),
+        Index("ix_balance_checkpoints_tenant_id", "tenant_id"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), default="default", server_default="default")
     account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
     through_line_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ledger_lines.id"))
     balance: Mapped[int] = mapped_column(BigInteger)
@@ -204,9 +222,11 @@ class OutboxEvent(Base):
             "id",
             postgresql_where=text("status = 'PENDING'"),
         ),
+        Index("ix_outbox_events_tenant_id", "tenant_id"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), default="default", server_default="default")
     event_type: Mapped[str] = mapped_column(String(64))
     aggregate_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
@@ -222,10 +242,12 @@ class OutboxEvent(Base):
 
 class WebhookEndpoint(Base):
     __tablename__ = "webhook_endpoints"
+    __table_args__ = (Index("ix_webhook_endpoints_tenant_id", "tenant_id"),)
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(64), default="default", server_default="default")
     url: Mapped[str] = mapped_column(String(500))
-    signing_secret: Mapped[str] = mapped_column(String(128))
+    signing_secret: Mapped[str] = mapped_column(String(512))
     event_types: Mapped[list[str]] = mapped_column(JSONB, default=list)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -233,8 +255,10 @@ class WebhookEndpoint(Base):
 
 class ApiKey(Base):
     __tablename__ = "api_keys"
+    __table_args__ = (Index("ix_api_keys_tenant_id", "tenant_id"),)
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(64), default="default", server_default="default")
     name: Mapped[str] = mapped_column(String(128))
     key_prefix: Mapped[str] = mapped_column(String(16))
     key_hash: Mapped[str] = mapped_column(String(64), unique=True)
@@ -250,3 +274,5 @@ def _install_ledger_triggers(target: Any, connection: Connection, **kw: Any) -> 
     for statement in CREATE_STATEMENTS:
         connection.exec_driver_sql(statement)
     connection.exec_driver_sql(CHECKPOINT_APPEND_ONLY_TRIGGER_SQL)
+    for statement in RLS_ENABLE_STATEMENTS:
+        connection.exec_driver_sql(statement)

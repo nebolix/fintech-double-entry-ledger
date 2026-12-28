@@ -15,6 +15,11 @@ class Unauthorized(LedgerError):
     code = "unauthorized"
 
 
+class InvalidTenant(LedgerError):
+    status_code = 400
+    code = "invalid_tenant"
+
+
 class Forbidden(LedgerError):
     status_code = 403
     code = "forbidden"
@@ -83,3 +88,8 @@ class InsufficientFunds(LedgerError):
 class IdempotencyKeyReuse(LedgerError):
     status_code = 422
     code = "idempotency_key_reuse"
+
+
+class InvalidWebhookUrl(LedgerError):
+    status_code = 422
+    code = "invalid_webhook_url"

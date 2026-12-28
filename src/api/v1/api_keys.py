@@ -1,7 +1,7 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.database import get_session
@@ -18,8 +18,13 @@ SessionDep = Annotated[AsyncSession, Depends(get_session)]
     status_code=201,
     dependencies=[Depends(require_scope("admin"))],
 )
-async def create_key(data: ApiKeyCreate, session: SessionDep) -> ApiKeyCreatedRead:
-    return await create_api_key(session, data)
+async def create_key(
+    data: ApiKeyCreate,
+    request: Request,
+    session: SessionDep,
+) -> ApiKeyCreatedRead:
+    allow_cross_tenant = bool(request.scope.get("ledger_is_bootstrap_admin", False))
+    return await create_api_key(session, data, allow_cross_tenant=allow_cross_tenant)
 
 
 @router.get(

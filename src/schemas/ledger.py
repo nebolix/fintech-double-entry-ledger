@@ -20,6 +20,7 @@ class AccountRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    tenant_id: str = "default"
     name: str
     currency: str
     kind: str
@@ -31,6 +32,10 @@ class AccountBalance(AccountRead):
     balance: int = Field(description="Derived: SUM(credits) - SUM(debits), minor units")
     held_amount: int = Field(default=0, description="Active uncaptured holds, minor units")
     available_balance: int = Field(description="balance - held_amount, minor units")
+    as_of: datetime | None = Field(
+        default=None,
+        description="Point-in-time timestamp used for historical balance derivation, if requested",
+    )
 
 
 class TransferCreate(BaseModel):
@@ -217,6 +222,7 @@ class WebhookCreatedRead(WebhookRead):
 class ApiKeyCreate(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     scopes: list[str] = Field(min_length=1, max_length=3)
+    tenant_id: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
     @field_validator("scopes")
     @classmethod
@@ -232,6 +238,7 @@ class ApiKeyRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    tenant_id: str = "default"
     name: str
     key_prefix: str
     scopes: list[str]
@@ -288,4 +295,5 @@ class ReconciliationReport(BaseModel):
     negative_available_balances: int
     checkpoint_drift_count: int
     double_reversal_count: int
+    cross_tenant_violations: int = 0
     checked_at: datetime
