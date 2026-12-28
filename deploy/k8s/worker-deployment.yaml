@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledger-worker
+  namespace: fintech-ledger
+  labels:
+    app.kubernetes.io/name: fintech-ledger-worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fintech-ledger-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fintech-ledger-worker
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: worker
+          image: ghcr.io/nebolix/fintech-double-entry-ledger:2.0.0
+          command: ["python", "-m", "src.worker"]
+          envFrom:
+            - configMapRef:
+                name: ledger-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ledger-secrets
+                  key: database-url
+            - name: WEBHOOK_SECRET_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ledger-secrets
+                  key: webhook-secret-encryption-key
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi

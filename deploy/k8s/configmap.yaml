@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ledger-config
+  namespace: fintech-ledger
+data:
+  DB_ISOLATION_LEVEL: "READ COMMITTED"
+  DB_POOL_SIZE: "20"
+  DB_MAX_OVERFLOW: "5"
+  AUTH_ENABLED: "true"
+  RATE_LIMIT_ENABLED: "true"
+  RATE_LIMIT_BACKEND: "redis"
+  RATE_LIMIT_RPM: "600"
+  RATE_LIMIT_BURST: "60"
+  WEBHOOK_ALLOW_PRIVATE_URLS: "false"
+  OTEL_SERVICE_NAME: "fintech-double-entry-ledger"
+  OUTBOX_POLL_INTERVAL_SECONDS: "1.0"
+  OUTBOX_BATCH_SIZE: "50"

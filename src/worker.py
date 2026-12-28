@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.config import get_settings
 from src.core.database import SessionFactory, engine
+from src.core.tracing import new_span_id, new_trace_id, span_id_var, trace_id_var
 from src.services.outbox_service import WebhookSender, dispatch_pending_events
 
 _worker_logger = logging.getLogger("ledger.worker")
@@ -32,6 +33,8 @@ def _log(level: str, event: str, **fields: object) -> None:
         "timestamp": datetime.now(UTC).isoformat(),
         "level": level,
         "component": "outbox_worker",
+        "trace_id": trace_id_var.get(),
+        "span_id": span_id_var.get(),
         "event": event,
         **fields,
     }
@@ -62,6 +65,8 @@ async def run_worker(
             break
         cycles += 1
         claimed = 0
+        trace_token = trace_id_var.set(new_trace_id())
+        span_token = span_id_var.set(new_span_id())
         try:
             async with session_factory() as session:
                 summary = await dispatch_pending_events(session, batch_size=size, sender=sender)
@@ -78,6 +83,9 @@ async def run_worker(
                 )
         except Exception as exc:  # noqa: BLE001
             _log("ERROR", "dispatch_error", error=f"{type(exc).__name__}: {exc}")
+        finally:
+            trace_id_var.reset(trace_token)
+            span_id_var.reset(span_token)
 
         if claimed == size:
             # Backlog likely remains; immediately claim the next batch.

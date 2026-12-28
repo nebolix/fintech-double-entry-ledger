@@ -16,11 +16,12 @@ from src.api.v1 import (
     transfers,
     ui,
 )
-from src.core.database import engine
+from src.core.database import engine, read_engine
 from src.core.errors import LedgerError
 from src.core.hardening import SecurityHeadersAndSizeMiddleware
 from src.core.observability import ObservabilityMiddleware, configure_logging
 from src.core.rate_limit import RateLimitMiddleware
+from src.core.tenancy import TenantMiddleware
 
 configure_logging()
 
@@ -29,11 +30,14 @@ configure_logging()
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
     await engine.dispose()
+    if read_engine is not engine:
+        await read_engine.dispose()
 
 
-app = FastAPI(title="Double-Entry Ledger API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Double-Entry Ledger API", version="2.0.0", lifespan=lifespan)
 app.add_middleware(SecurityHeadersAndSizeMiddleware)
 app.add_middleware(RateLimitMiddleware)
+app.add_middleware(TenantMiddleware)
 app.add_middleware(ObservabilityMiddleware)
 
 

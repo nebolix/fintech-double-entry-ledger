@@ -12,6 +12,16 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
+from src.core.tracing import (
+    format_traceparent,
+    new_span_id,
+    new_trace_id,
+    parse_traceparent,
+    schedule_span_export,
+    span_id_var,
+    trace_id_var,
+)
+
 request_id_var: ContextVar[str] = ContextVar("request_id", default="-")
 
 HISTOGRAM_BUCKETS: tuple[float, ...] = (
@@ -141,16 +151,32 @@ class ObservabilityMiddleware:
             return
 
         req_id = ""
+        incoming_traceparent: str | None = None
         for raw_key, raw_value in scope.get("headers", []):
-            if raw_key.lower() == b"x-request-id":
+            lower = raw_key.lower()
+            if lower == b"x-request-id":
                 req_id = raw_value.decode("latin1").strip()[:128]
-                break
+            elif lower == b"traceparent":
+                incoming_traceparent = raw_value.decode("latin1").strip()
         if not req_id:
             req_id = str(uuid.uuid4())
 
+        parsed_tp = parse_traceparent(incoming_traceparent)
+        if parsed_tp is not None:
+            trace_id, parent_span_id, trace_flags = parsed_tp
+        else:
+            trace_id = new_trace_id()
+            parent_span_id = None
+            trace_flags = "01"
+        span_id = new_span_id()
+        response_traceparent = format_traceparent(trace_id, span_id, trace_flags)
+
         token = request_id_var.set(req_id)
+        trace_token = trace_id_var.set(trace_id)
+        span_token = span_id_var.set(span_id)
         status_code = 500
         start = time.perf_counter()
+        start_ns = time.time_ns()
 
         async def send_wrapper(message: ASGIMessage) -> None:
             nonlocal status_code
@@ -158,6 +184,7 @@ class ObservabilityMiddleware:
                 status_code = int(message["status"])
                 headers = list(message.get("headers", []))
                 headers.append((b"x-request-id", req_id.encode("latin1")))
+                headers.append((b"traceparent", response_traceparent.encode("latin1")))
                 message["headers"] = headers
             await send(message)
 
@@ -165,18 +192,41 @@ class ObservabilityMiddleware:
             await self.app(scope, receive, send_wrapper)
         finally:
             duration = time.perf_counter() - start
+            end_ns = time.time_ns()
             request_id_var.reset(token)
+            trace_id_var.reset(trace_token)
+            span_id_var.reset(span_token)
             method = str(scope.get("method", "UNKNOWN"))
             route = scope.get("route")
             route_path = str(getattr(route, "path", scope.get("path", "/")))
+            tenant_id = str(scope.get("ledger_tenant_id", "default"))
             metrics.observe_http(method, route_path, status_code, duration)
             payload = {
                 "timestamp": datetime.now(UTC).isoformat(),
                 "level": "INFO",
                 "request_id": req_id,
+                "trace_id": trace_id,
+                "span_id": span_id,
+                "tenant_id": tenant_id,
                 "method": method,
                 "path": route_path,
                 "status_code": status_code,
                 "duration_ms": round(duration * 1000, 3),
             }
             _access_logger.info(json.dumps(payload, separators=(",", ":")))
+            schedule_span_export(
+                trace_id=trace_id,
+                span_id=span_id,
+                parent_span_id=parent_span_id,
+                name=f"{method} {route_path}",
+                start_time_unix_nano=start_ns,
+                end_time_unix_nano=end_ns,
+                status_code=status_code,
+                attributes={
+                    "http.method": method,
+                    "http.route": route_path,
+                    "http.status_code": status_code,
+                    "ledger.request_id": req_id,
+                    "ledger.tenant_id": tenant_id,
+                },
+            )
