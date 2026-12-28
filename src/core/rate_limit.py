@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import math
 import threading
 import time
@@ -10,9 +11,11 @@ from typing import Any
 
 from src.core.config import get_settings
 from src.core.observability import metrics
+from src.core.redis_rate_limit import redis_rate_limiter
 
 EXEMPT_PATHS = frozenset({"/health", "/metrics"})
 MAX_BUCKETS = 10_000
+_logger = logging.getLogger("ledger.rate_limit")
 
 
 class TokenBucketLimiter:
@@ -113,11 +116,32 @@ class RateLimitMiddleware:
             return
 
         client_key = _extract_client_key(scope)
-        allowed, remaining, reset_epoch = rate_limiter.allow(
-            client_key,
-            rpm=settings.rate_limit_rpm,
-            burst=settings.rate_limit_burst,
-        )
+        if settings.rate_limit_backend.lower() == "redis":
+            try:
+                allowed, remaining, reset_epoch = await redis_rate_limiter.allow(
+                    client_key,
+                    rpm=settings.rate_limit_rpm,
+                    burst=settings.rate_limit_burst,
+                    redis_url=settings.redis_url,
+                )
+            except (OSError, TimeoutError, ValueError) as exc:
+                _logger.warning(
+                    "Redis rate limiter unavailable (%s: %s); falling back to memory",
+                    type(exc).__name__,
+                    exc,
+                )
+                metrics.inc_operation("rate_limit", "redis_fallback")
+                allowed, remaining, reset_epoch = rate_limiter.allow(
+                    client_key,
+                    rpm=settings.rate_limit_rpm,
+                    burst=settings.rate_limit_burst,
+                )
+        else:
+            allowed, remaining, reset_epoch = rate_limiter.allow(
+                client_key,
+                rpm=settings.rate_limit_rpm,
+                burst=settings.rate_limit_burst,
+            )
         rate_headers = [
             (b"x-ratelimit-limit", str(settings.rate_limit_burst).encode("latin1")),
             (b"x-ratelimit-remaining", str(remaining).encode("latin1")),
