@@ -12,9 +12,23 @@ os.environ["DATABASE_URL"] = os.environ.get(
     "TEST_DATABASE_URL", "postgresql+asyncpg://ledger:ledger@localhost:5432/ledger_test"
 )
 
+from src.core import ssrf  # noqa: E402
 from src.core.database import SessionFactory, engine  # noqa: E402
 from src.main import app  # noqa: E402
 from src.models.ledger import Base  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _stub_example_com_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve example.com deterministically in tests (avoids local VPN/DNS sinkholes)."""
+    original_resolve = ssrf._default_resolve
+
+    async def _resolve(hostname: str, port: int) -> list[str]:
+        if hostname == "example.com":
+            return ["93.184.216.34"]
+        return await original_resolve(hostname, port)
+
+    monkeypatch.setattr(ssrf, "_default_resolve", _resolve)
 
 
 @pytest_asyncio.fixture(scope="session", autouse=True)
