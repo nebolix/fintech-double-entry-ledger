@@ -1,4 +1,6 @@
+import csv
 import hashlib
+import io
 import json
 import uuid
 from collections import defaultdict
@@ -27,6 +29,7 @@ from src.core.errors import (
     LedgerError,
 )
 from src.core.observability import metrics
+from src.core.tenancy import get_current_tenant_id, set_session_tenant
 from src.models.ledger import (
     Account,
     AccountKind,
@@ -110,6 +113,7 @@ async def _with_retries[T](
     for attempt in range(1, attempts + 1):
         try:
             async with session.begin():
+                await set_session_tenant(session)
                 return await fn()
         except DBAPIError as exc:
             if _sqlstate(exc) in RETRYABLE_SQLSTATES and attempt < attempts:
@@ -139,19 +143,23 @@ async def _claim_or_replay(
 ) -> dict[str, Any] | None:
     """Claim an idempotency key or return the previously stored response body.
 
-    A concurrent request with the same key blocks on the unique index until the
-    first transaction commits or rolls back, then sees the stored row.
+    A concurrent request with the same (tenant_id, key) blocks on the primary key
+    until the first transaction commits or rolls back, then sees the stored row.
     """
+    tid = get_current_tenant_id()
     inserted = await session.execute(
         pg_insert(IdempotencyKey)
-        .values(key=idempotency_key, request_hash=request_hash)
-        .on_conflict_do_nothing(index_elements=[IdempotencyKey.key])
+        .values(tenant_id=tid, key=idempotency_key, request_hash=request_hash)
+        .on_conflict_do_nothing(index_elements=[IdempotencyKey.tenant_id, IdempotencyKey.key])
         .returning(IdempotencyKey.key)
     )
     if inserted.scalar_one_or_none() is None:
         stored = (
             await session.execute(
-                select(IdempotencyKey).where(IdempotencyKey.key == idempotency_key)
+                select(IdempotencyKey).where(
+                    IdempotencyKey.tenant_id == tid,
+                    IdempotencyKey.key == idempotency_key,
+                )
             )
         ).scalar_one()
         if stored.request_hash != request_hash:
@@ -166,13 +174,21 @@ async def _store_idempotency_response(
     idempotency_key: str,
     body: dict[str, Any],
 ) -> None:
-    key_row = await session.get(IdempotencyKey, idempotency_key)
-    assert key_row is not None
+    tid = get_current_tenant_id()
+    key_row = (
+        await session.execute(
+            select(IdempotencyKey).where(
+                IdempotencyKey.tenant_id == tid,
+                IdempotencyKey.key == idempotency_key,
+            )
+        )
+    ).scalar_one()
     key_row.response_body = body
 
 
 async def create_account(session: AsyncSession, data: AccountCreate) -> Account:
-    account = Account(name=data.name, currency=data.currency, kind=data.kind)
+    tid = await set_session_tenant(session)
+    account = Account(tenant_id=tid, name=data.name, currency=data.currency, kind=data.kind)
     session.add(account)
     await session.commit()
     await session.refresh(account)
@@ -183,6 +199,7 @@ async def get_balances(session: AsyncSession, account_ids: list[uuid.UUID]) -> d
     """Derive balances from latest immutable checkpoint plus newer ledger lines."""
     if not account_ids:
         return {}
+    tid = await set_session_tenant(session)
     unique_ids = list(set(account_ids))
     latest_cp = (
         select(
@@ -190,7 +207,10 @@ async def get_balances(session: AsyncSession, account_ids: list[uuid.UUID]) -> d
             BalanceCheckpoint.through_line_id.label("through_line_id"),
             BalanceCheckpoint.balance.label("balance"),
         )
-        .where(BalanceCheckpoint.account_id.in_(unique_ids))
+        .where(
+            BalanceCheckpoint.tenant_id == tid,
+            BalanceCheckpoint.account_id.in_(unique_ids),
+        )
         .distinct(BalanceCheckpoint.account_id)
         .order_by(BalanceCheckpoint.account_id, BalanceCheckpoint.through_line_id.desc())
         .cte("latest_cp")
@@ -207,6 +227,7 @@ async def get_balances(session: AsyncSession, account_ids: list[uuid.UUID]) -> d
         select(LedgerLine.account_id, func.coalesce(func.sum(signed), 0))
         .outerjoin(latest_cp, LedgerLine.account_id == latest_cp.c.account_id)
         .where(
+            LedgerLine.tenant_id == tid,
             LedgerLine.account_id.in_(unique_ids),
             LedgerLine.id > func.coalesce(latest_cp.c.through_line_id, 0),
         )
@@ -222,14 +243,41 @@ async def get_balance(session: AsyncSession, account_id: uuid.UUID) -> int:
     return (await get_balances(session, [account_id]))[account_id]
 
 
-async def get_full_scan_balance(session: AsyncSession, account_id: uuid.UUID) -> int:
-    """Full-scan balance derivation ignoring checkpoints (used for reconciliation)."""
+async def get_balance_as_of(
+    session: AsyncSession,
+    account_id: uuid.UUID,
+    as_of: datetime,
+) -> int:
+    """Derive point-in-time historical balance for entries created at or before ``as_of``."""
+    tid = await set_session_tenant(session)
     signed = case(
         (LedgerLine.direction == Direction.CREDIT.value, LedgerLine.amount),
         else_=-LedgerLine.amount,
     )
     result = await session.execute(
-        select(func.coalesce(func.sum(signed), 0)).where(LedgerLine.account_id == account_id)
+        select(func.coalesce(func.sum(signed), 0))
+        .join(JournalEntry, LedgerLine.entry_id == JournalEntry.id)
+        .where(
+            LedgerLine.tenant_id == tid,
+            LedgerLine.account_id == account_id,
+            JournalEntry.created_at <= as_of,
+        )
+    )
+    return int(result.scalar_one())
+
+
+async def get_full_scan_balance(session: AsyncSession, account_id: uuid.UUID) -> int:
+    """Full-scan balance derivation ignoring checkpoints (used for reconciliation)."""
+    tid = await set_session_tenant(session)
+    signed = case(
+        (LedgerLine.direction == Direction.CREDIT.value, LedgerLine.amount),
+        else_=-LedgerLine.amount,
+    )
+    result = await session.execute(
+        select(func.coalesce(func.sum(signed), 0)).where(
+            LedgerLine.tenant_id == tid,
+            LedgerLine.account_id == account_id,
+        )
     )
     return int(result.scalar_one())
 
@@ -243,8 +291,10 @@ async def get_held_amounts(
     """Sum active, non-expired hold amounts per account."""
     if not account_ids:
         return {}
+    tid = await set_session_tenant(session)
     unique_ids = list(set(account_ids))
     conditions = [
+        Hold.tenant_id == tid,
         Hold.account_id.in_(unique_ids),
         Hold.status == HoldStatus.ACTIVE.value,
         or_(Hold.expires_at.is_(None), Hold.expires_at > func.now()),
@@ -268,15 +318,40 @@ async def get_held_amount(session: AsyncSession, account_id: uuid.UUID) -> int:
     return (await get_held_amounts(session, [account_id]))[account_id]
 
 
+async def get_held_amount_as_of(
+    session: AsyncSession,
+    account_id: uuid.UUID,
+    as_of: datetime,
+) -> int:
+    """Sum holds that were active and unexpired at ``as_of``."""
+    tid = await set_session_tenant(session)
+    result = await session.execute(
+        select(func.coalesce(func.sum(Hold.amount), 0)).where(
+            Hold.tenant_id == tid,
+            Hold.account_id == account_id,
+            Hold.created_at <= as_of,
+            or_(Hold.settled_at.is_(None), Hold.settled_at > as_of),
+            or_(Hold.expires_at.is_(None), Hold.expires_at > as_of),
+        )
+    )
+    return int(result.scalar_one())
+
+
 async def get_account(session: AsyncSession, account_id: uuid.UUID) -> Account:
-    account = await session.get(Account, account_id)
+    tid = await set_session_tenant(session)
+    account = (
+        await session.execute(
+            select(Account).where(Account.id == account_id, Account.tenant_id == tid)
+        )
+    ).scalar_one_or_none()
     if account is None:
         raise AccountNotFound(f"account {account_id} not found")
     return account
 
 
 async def ledger_totals(session: AsyncSession) -> tuple[int, int]:
-    """Global (total_debits, total_credits). Must always be equal."""
+    """Global (total_debits, total_credits) for the current tenant. Must always be equal."""
+    tid = await set_session_tenant(session)
     result = await session.execute(
         select(
             func.coalesce(
@@ -287,7 +362,7 @@ async def ledger_totals(session: AsyncSession) -> tuple[int, int]:
                 func.sum(LedgerLine.amount).filter(LedgerLine.direction == Direction.CREDIT.value),
                 0,
             ),
-        )
+        ).where(LedgerLine.tenant_id == tid)
     )
     debits, credits = result.one()
     return int(debits), int(credits)
@@ -302,11 +377,15 @@ async def _lock_accounts_and_validate(
     exclude_hold_id: uuid.UUID | None = None,
 ) -> dict[uuid.UUID, Account]:
     """Lock accounts in ascending UUID order and enforce currency & available-balance invariants."""
+    tid = get_current_tenant_id()
     ids = sorted(set(account_ids))
     locked = (
         (
             await session.execute(
-                select(Account).where(Account.id.in_(ids)).order_by(Account.id).with_for_update()
+                select(Account)
+                .where(Account.tenant_id == tid, Account.id.in_(ids))
+                .order_by(Account.id)
+                .with_for_update()
             )
         )
         .scalars()
@@ -385,12 +464,14 @@ async def _transfer_once(
     source = accounts[data.from_account_id]
     destination = accounts[data.to_account_id]
 
-    entry = JournalEntry(description=data.description)
+    tid = get_current_tenant_id()
+    entry = JournalEntry(tenant_id=tid, description=data.description)
     session.add(entry)
     await session.flush()
     session.add_all(
         [
             LedgerLine(
+                tenant_id=tid,
                 entry_id=entry.id,
                 account_id=source.id,
                 direction=Direction.DEBIT.value,
@@ -398,6 +479,7 @@ async def _transfer_once(
                 currency=data.currency,
             ),
             LedgerLine(
+                tenant_id=tid,
                 entry_id=entry.id,
                 account_id=destination.id,
                 direction=Direction.CREDIT.value,
@@ -487,11 +569,13 @@ async def _journal_entry_once(
         dict(net_deltas),
     )
 
-    entry = JournalEntry(description=data.description)
+    tid = get_current_tenant_id()
+    entry = JournalEntry(tenant_id=tid, description=data.description)
     session.add(entry)
     await session.flush()
     db_lines = [
         LedgerLine(
+            tenant_id=tid,
             entry_id=entry.id,
             account_id=line.account_id,
             direction=line.direction.value,
@@ -514,14 +598,19 @@ async def _journal_entry_once(
 
 
 async def get_journal_entry(session: AsyncSession, entry_id: uuid.UUID) -> JournalEntryRead:
-    entry = await session.get(JournalEntry, entry_id)
+    tid = await set_session_tenant(session)
+    entry = (
+        await session.execute(
+            select(JournalEntry).where(JournalEntry.id == entry_id, JournalEntry.tenant_id == tid)
+        )
+    ).scalar_one_or_none()
     if entry is None:
         raise EntryNotFound(f"journal entry {entry_id} not found")
     lines = list(
         (
             await session.execute(
                 select(LedgerLine)
-                .where(LedgerLine.entry_id == entry_id)
+                .where(LedgerLine.tenant_id == tid, LedgerLine.entry_id == entry_id)
                 .order_by(LedgerLine.id.asc())
             )
         )
@@ -530,7 +619,10 @@ async def get_journal_entry(session: AsyncSession, entry_id: uuid.UUID) -> Journ
     )
     reversed_by = (
         await session.execute(
-            select(JournalEntry.id).where(JournalEntry.reverses_entry_id == entry_id)
+            select(JournalEntry.id).where(
+                JournalEntry.tenant_id == tid,
+                JournalEntry.reverses_entry_id == entry_id,
+            )
         )
     ).scalar_one_or_none()
     return _build_entry_read(entry, lines, reversed_by_entry_id=reversed_by)
@@ -564,11 +656,14 @@ async def _reverse_once(
     if cached is not None:
         return JournalEntryRead.model_validate(cached), True
 
+    tid = get_current_tenant_id()
     # Lock target journal_entry FIRST, then accounts in ascending UUID order.
     # Normal transfers/entries never lock journal_entries, so this order is deadlock-free.
     target = (
         await session.execute(
-            select(JournalEntry).where(JournalEntry.id == entry_id).with_for_update()
+            select(JournalEntry)
+            .where(JournalEntry.id == entry_id, JournalEntry.tenant_id == tid)
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if target is None:
@@ -578,7 +673,10 @@ async def _reverse_once(
 
     existing_reversal = (
         await session.execute(
-            select(JournalEntry.id).where(JournalEntry.reverses_entry_id == entry_id)
+            select(JournalEntry.id).where(
+                JournalEntry.tenant_id == tid,
+                JournalEntry.reverses_entry_id == entry_id,
+            )
         )
     ).scalar_one_or_none()
     if existing_reversal is not None:
@@ -588,7 +686,7 @@ async def _reverse_once(
         (
             await session.execute(
                 select(LedgerLine)
-                .where(LedgerLine.entry_id == entry_id)
+                .where(LedgerLine.tenant_id == tid, LedgerLine.entry_id == entry_id)
                 .order_by(LedgerLine.id.asc())
             )
         )
@@ -615,6 +713,7 @@ async def _reverse_once(
     )
 
     reversal_entry = JournalEntry(
+        tenant_id=tid,
         description=description if description is not None else f"Reversal of {entry_id}",
         reverses_entry_id=target.id,
     )
@@ -628,6 +727,7 @@ async def _reverse_once(
 
     db_lines = [
         LedgerLine(
+            tenant_id=tid,
             entry_id=reversal_entry.id,
             account_id=account_id,
             direction=direction,
@@ -649,17 +749,25 @@ async def _reverse_once(
     return response, False
 
 
+def _sanitize_csv_cell(value: str) -> str:
+    """Neutralize spreadsheet formula injection (OWASP CSV injection defense)."""
+    if value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{value}"
+    return value
+
+
 async def list_account_entries(
     session: AsyncSession,
     account_id: uuid.UUID,
     limit: int = 50,
     cursor: int | None = None,
 ) -> AccountEntriesPage:
+    tid = await set_session_tenant(session)
     account = await get_account(session, account_id)
     stmt = (
         select(LedgerLine, JournalEntry)
         .join(JournalEntry, LedgerLine.entry_id == JournalEntry.id)
-        .where(LedgerLine.account_id == account_id)
+        .where(LedgerLine.tenant_id == tid, LedgerLine.account_id == account_id)
     )
     if cursor is not None:
         stmt = stmt.where(LedgerLine.id < cursor)
@@ -692,6 +800,86 @@ async def list_account_entries(
         items=items,
         next_cursor=next_cursor,
     )
+
+
+async def export_account_statement_csv(
+    session: AsyncSession,
+    account_id: uuid.UUID,
+    *,
+    from_ts: datetime | None = None,
+    to_ts: datetime | None = None,
+    limit: int = 10_000,
+) -> str:
+    """Export an account statement as RFC 4180 CSV with exact running balances."""
+    if from_ts is not None and to_ts is not None and from_ts > to_ts:
+        raise InvalidTransfer("'from' timestamp must be earlier than or equal to 'to'")
+
+    tid = await set_session_tenant(session)
+    await get_account(session, account_id)
+
+    signed = case(
+        (LedgerLine.direction == Direction.CREDIT.value, LedgerLine.amount),
+        else_=-LedgerLine.amount,
+    )
+    running = 0
+    if from_ts is not None:
+        opening_result = await session.execute(
+            select(func.coalesce(func.sum(signed), 0))
+            .join(JournalEntry, LedgerLine.entry_id == JournalEntry.id)
+            .where(
+                LedgerLine.tenant_id == tid,
+                LedgerLine.account_id == account_id,
+                JournalEntry.created_at < from_ts,
+            )
+        )
+        running = int(opening_result.scalar_one())
+
+    stmt = (
+        select(LedgerLine, JournalEntry)
+        .join(JournalEntry, LedgerLine.entry_id == JournalEntry.id)
+        .where(LedgerLine.tenant_id == tid, LedgerLine.account_id == account_id)
+    )
+    if from_ts is not None:
+        stmt = stmt.where(JournalEntry.created_at >= from_ts)
+    if to_ts is not None:
+        stmt = stmt.where(JournalEntry.created_at <= to_ts)
+    stmt = stmt.order_by(JournalEntry.created_at.asc(), LedgerLine.id.asc()).limit(limit)
+
+    rows = (await session.execute(stmt)).all()
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    writer.writerow(
+        [
+            "line_id",
+            "entry_id",
+            "created_at",
+            "direction",
+            "amount",
+            "signed_amount",
+            "running_balance",
+            "currency",
+            "description",
+            "reverses_entry_id",
+        ]
+    )
+    for line, entry in rows:
+        signed_amount = line.amount if line.direction == Direction.CREDIT.value else -line.amount
+        running += signed_amount
+        writer.writerow(
+            [
+                line.id,
+                str(line.entry_id),
+                entry.created_at.isoformat(),
+                line.direction,
+                line.amount,
+                signed_amount,
+                running,
+                line.currency,
+                _sanitize_csv_cell(entry.description),
+                str(entry.reverses_entry_id) if entry.reverses_entry_id is not None else "",
+            ]
+        )
+    return buffer.getvalue()
 
 
 async def create_hold(
@@ -728,7 +916,9 @@ async def _create_hold_once(
     if data.expires_in_seconds is not None:
         expires_at = datetime.now(UTC) + timedelta(seconds=data.expires_in_seconds)
 
+    tid = get_current_tenant_id()
     hold = Hold(
+        tenant_id=tid,
         account_id=data.account_id,
         currency=data.currency,
         amount=data.amount,
@@ -747,7 +937,10 @@ async def _create_hold_once(
 
 
 async def get_hold(session: AsyncSession, hold_id: uuid.UUID) -> HoldRead:
-    hold = await session.get(Hold, hold_id)
+    tid = await set_session_tenant(session)
+    hold = (
+        await session.execute(select(Hold).where(Hold.id == hold_id, Hold.tenant_id == tid))
+    ).scalar_one_or_none()
     if hold is None:
         raise HoldNotFound(f"hold {hold_id} not found")
     return HoldRead.model_validate(hold)
@@ -782,8 +975,11 @@ async def _capture_hold_once(
         return HoldRead.model_validate(cached), True
 
     # Lock hold row FIRST, then accounts in ascending UUID order.
+    tid = get_current_tenant_id()
     hold = (
-        await session.execute(select(Hold).where(Hold.id == hold_id).with_for_update())
+        await session.execute(
+            select(Hold).where(Hold.id == hold_id, Hold.tenant_id == tid).with_for_update()
+        )
     ).scalar_one_or_none()
     if hold is None:
         raise HoldNotFound(f"hold {hold_id} not found")
@@ -812,12 +1008,13 @@ async def _capture_hold_once(
         if data.description is not None
         else (hold.description or f"Capture hold {hold_id}")
     )
-    entry = JournalEntry(description=entry_desc)
+    entry = JournalEntry(tenant_id=tid, description=entry_desc)
     session.add(entry)
     await session.flush()
     session.add_all(
         [
             LedgerLine(
+                tenant_id=tid,
                 entry_id=entry.id,
                 account_id=hold.account_id,
                 direction=Direction.DEBIT.value,
@@ -825,6 +1022,7 @@ async def _capture_hold_once(
                 currency=hold.currency,
             ),
             LedgerLine(
+                tenant_id=tid,
                 entry_id=entry.id,
                 account_id=data.to_account_id,
                 direction=Direction.CREDIT.value,
@@ -870,8 +1068,11 @@ async def _void_hold_once(
     if cached is not None:
         return HoldRead.model_validate(cached), True
 
+    tid = get_current_tenant_id()
     hold = (
-        await session.execute(select(Hold).where(Hold.id == hold_id).with_for_update())
+        await session.execute(
+            select(Hold).where(Hold.id == hold_id, Hold.tenant_id == tid).with_for_update()
+        )
     ).scalar_one_or_none()
     if hold is None:
         raise HoldNotFound(f"hold {hold_id} not found")
@@ -897,15 +1098,23 @@ async def create_balance_checkpoint(
     """Append an immutable balance checkpoint at the account's latest ledger line."""
 
     async def _op() -> tuple[BalanceCheckpointRead, bool]:
+        tid = get_current_tenant_id()
         account = (
-            await session.execute(select(Account).where(Account.id == account_id).with_for_update())
+            await session.execute(
+                select(Account)
+                .where(Account.id == account_id, Account.tenant_id == tid)
+                .with_for_update()
+            )
         ).scalar_one_or_none()
         if account is None:
             raise AccountNotFound(f"account {account_id} not found")
 
         max_line_id = (
             await session.execute(
-                select(func.max(LedgerLine.id)).where(LedgerLine.account_id == account_id)
+                select(func.max(LedgerLine.id)).where(
+                    LedgerLine.tenant_id == tid,
+                    LedgerLine.account_id == account_id,
+                )
             )
         ).scalar_one_or_none()
         if max_line_id is None:
@@ -914,6 +1123,7 @@ async def create_balance_checkpoint(
         existing = (
             await session.execute(
                 select(BalanceCheckpoint).where(
+                    BalanceCheckpoint.tenant_id == tid,
                     BalanceCheckpoint.account_id == account_id,
                     BalanceCheckpoint.through_line_id == max_line_id,
                 )
@@ -924,6 +1134,7 @@ async def create_balance_checkpoint(
 
         bal = await get_balance(session, account_id)
         cp = BalanceCheckpoint(
+            tenant_id=tid,
             account_id=account_id,
             through_line_id=int(max_line_id),
             balance=bal,
@@ -941,12 +1152,16 @@ async def list_balance_checkpoints(
     account_id: uuid.UUID,
     limit: int = 20,
 ) -> list[BalanceCheckpointRead]:
+    tid = await set_session_tenant(session)
     await get_account(session, account_id)
     rows = (
         (
             await session.execute(
                 select(BalanceCheckpoint)
-                .where(BalanceCheckpoint.account_id == account_id)
+                .where(
+                    BalanceCheckpoint.tenant_id == tid,
+                    BalanceCheckpoint.account_id == account_id,
+                )
                 .order_by(BalanceCheckpoint.through_line_id.desc())
                 .limit(limit)
             )
@@ -958,7 +1173,8 @@ async def list_balance_checkpoints(
 
 
 async def get_trial_balance(session: AsyncSession) -> TrialBalanceRead:
-    """Compute per-currency trial balance and active hold totals across the ledger."""
+    """Compute per-currency trial balance and active hold totals for the current tenant."""
+    tid = await set_session_tenant(session)
     line_rows = (
         await session.execute(
             select(
@@ -978,6 +1194,7 @@ async def get_trial_balance(session: AsyncSession) -> TrialBalanceRead:
                 func.count(LedgerLine.id),
                 func.count(func.distinct(LedgerLine.entry_id)),
             )
+            .where(LedgerLine.tenant_id == tid)
             .group_by(LedgerLine.currency)
             .order_by(LedgerLine.currency.asc())
         )
@@ -987,6 +1204,7 @@ async def get_trial_balance(session: AsyncSession) -> TrialBalanceRead:
         await session.execute(
             select(Hold.currency, func.coalesce(func.sum(Hold.amount), 0))
             .where(
+                Hold.tenant_id == tid,
                 Hold.status == HoldStatus.ACTIVE.value,
                 or_(Hold.expires_at.is_(None), Hold.expires_at > func.now()),
             )
@@ -1030,7 +1248,8 @@ async def list_accounts(
     kind: str | None = None,
     status: str | None = None,
 ) -> list[AccountBalance]:
-    stmt = select(Account)
+    tid = await set_session_tenant(session)
+    stmt = select(Account).where(Account.tenant_id == tid)
     if currency is not None:
         stmt = stmt.where(Account.currency == currency)
     if kind is not None:
@@ -1061,8 +1280,13 @@ async def update_account_status(
     new_status: AccountStatus,
 ) -> AccountRead:
     async def _op() -> AccountRead:
+        tid = get_current_tenant_id()
         account = (
-            await session.execute(select(Account).where(Account.id == account_id).with_for_update())
+            await session.execute(
+                select(Account)
+                .where(Account.id == account_id, Account.tenant_id == tid)
+                .with_for_update()
+            )
         ).scalar_one_or_none()
         if account is None:
             raise AccountNotFound(f"account {account_id} not found")
@@ -1100,11 +1324,13 @@ async def _get_or_create_fx_clearing(
 ) -> uuid.UUID:
     if explicit_id is not None:
         return explicit_id
+    tid = get_current_tenant_id()
     name = f"fx-clearing-{currency}"
     existing = (
         await session.execute(
             select(Account.id)
             .where(
+                Account.tenant_id == tid,
                 Account.name == name,
                 Account.currency == currency,
                 Account.kind == AccountKind.SYSTEM.value,
@@ -1114,7 +1340,7 @@ async def _get_or_create_fx_clearing(
     ).scalar_one_or_none()
     if existing is not None:
         return existing
-    clearing = Account(name=name, currency=currency, kind=AccountKind.SYSTEM.value)
+    clearing = Account(tenant_id=tid, name=name, currency=currency, kind=AccountKind.SYSTEM.value)
     session.add(clearing)
     await session.flush()
     return clearing.id
@@ -1150,10 +1376,19 @@ async def _fx_conversion_once(
     if target_amount <= 0:
         raise InvalidTransfer("converted target amount must be positive")
 
-    src_preview = await session.get(Account, data.from_account_id)
+    tid = get_current_tenant_id()
+    src_preview = (
+        await session.execute(
+            select(Account).where(Account.id == data.from_account_id, Account.tenant_id == tid)
+        )
+    ).scalar_one_or_none()
     if src_preview is None:
         raise AccountNotFound(f"account {data.from_account_id} not found")
-    dst_preview = await session.get(Account, data.to_account_id)
+    dst_preview = (
+        await session.execute(
+            select(Account).where(Account.id == data.to_account_id, Account.tenant_id == tid)
+        )
+    ).scalar_one_or_none()
     if dst_preview is None:
         raise AccountNotFound(f"account {data.to_account_id} not found")
     if src_preview.currency == dst_preview.currency:
@@ -1187,14 +1422,16 @@ async def _fx_conversion_once(
         raise InvalidTransfer(f"target clearing account must be SYSTEM in {dst_ccy}")
 
     entry = JournalEntry(
+        tenant_id=tid,
         description=data.description
-        or f"FX {data.source_amount} {src_ccy} -> {target_amount} {dst_ccy}"
+        or f"FX {data.source_amount} {src_ccy} -> {target_amount} {dst_ccy}",
     )
     session.add(entry)
     await session.flush()
     session.add_all(
         [
             LedgerLine(
+                tenant_id=tid,
                 entry_id=entry.id,
                 account_id=data.from_account_id,
                 direction=Direction.DEBIT.value,
@@ -1202,6 +1439,7 @@ async def _fx_conversion_once(
                 currency=src_ccy,
             ),
             LedgerLine(
+                tenant_id=tid,
                 entry_id=entry.id,
                 account_id=src_clearing_id,
                 direction=Direction.CREDIT.value,
@@ -1209,6 +1447,7 @@ async def _fx_conversion_once(
                 currency=src_ccy,
             ),
             LedgerLine(
+                tenant_id=tid,
                 entry_id=entry.id,
                 account_id=dst_clearing_id,
                 direction=Direction.DEBIT.value,
@@ -1216,6 +1455,7 @@ async def _fx_conversion_once(
                 currency=dst_ccy,
             ),
             LedgerLine(
+                tenant_id=tid,
                 entry_id=entry.id,
                 account_id=data.to_account_id,
                 direction=Direction.CREDIT.value,
@@ -1256,8 +1496,12 @@ async def prune_idempotency_keys(
     """Delete idempotency records older than ``older_than_hours`` without touching ledger data."""
     cutoff = datetime.now(UTC) - timedelta(hours=older_than_hours)
     async with session.begin():
+        tid = await set_session_tenant(session)
         result = await session.execute(
-            delete(IdempotencyKey).where(IdempotencyKey.created_at <= cutoff)
+            delete(IdempotencyKey).where(
+                IdempotencyKey.tenant_id == tid,
+                IdempotencyKey.created_at <= cutoff,
+            )
         )
         deleted = int(getattr(result, "rowcount", 0) or 0)
     return PruneIdempotencyResult(deleted=deleted, cutoff=cutoff)

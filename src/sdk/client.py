@@ -1,6 +1,7 @@
 """Typed asynchronous Python SDK for the Double-Entry FinTech Ledger API."""
 
 import uuid
+from datetime import datetime
 from types import TracebackType
 from typing import Any
 
@@ -42,12 +43,15 @@ class LedgerClient:
         base_url: str = "http://localhost:8000",
         *,
         api_key: str | None = None,
+        tenant_id: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = 10.0,
     ) -> None:
         headers: dict[str, str] = {}
         if api_key is not None:
             headers["X-API-Key"] = api_key
+        if tenant_id is not None:
+            headers["X-Tenant-ID"] = tenant_id
         self._client = httpx.AsyncClient(
             base_url=base_url,
             headers=headers,
@@ -139,9 +143,47 @@ class LedgerClient:
         data = await self._request("GET", "/api/v1/accounts", params=params)
         return [AccountBalance.model_validate(item) for item in data]
 
-    async def get_account(self, account_id: uuid.UUID | str) -> AccountBalance:
-        data = await self._request("GET", f"/api/v1/accounts/{account_id}")
+    async def get_account(
+        self,
+        account_id: uuid.UUID | str,
+        *,
+        as_of: datetime | None = None,
+    ) -> AccountBalance:
+        params: dict[str, Any] | None = None
+        if as_of is not None:
+            params = {"as_of": as_of.isoformat()}
+        data = await self._request("GET", f"/api/v1/accounts/{account_id}", params=params)
         return AccountBalance.model_validate(data)
+
+    async def export_statement_csv(
+        self,
+        account_id: uuid.UUID | str,
+        *,
+        from_ts: datetime | None = None,
+        to_ts: datetime | None = None,
+        limit: int = 10_000,
+    ) -> str:
+        params: dict[str, Any] = {"limit": limit}
+        if from_ts is not None:
+            params["from"] = from_ts.isoformat()
+        if to_ts is not None:
+            params["to"] = to_ts.isoformat()
+        response = await self._client.get(
+            f"/api/v1/accounts/{account_id}/statement.csv",
+            params=params,
+        )
+        if response.status_code >= 400:
+            error_code = "http_error"
+            detail = response.text
+            try:
+                body = response.json()
+                if isinstance(body, dict):
+                    error_code = str(body.get("error", error_code))
+                    detail = str(body.get("detail", detail))
+            except ValueError:
+                pass
+            raise LedgerAPIError(response.status_code, error_code, detail)
+        return response.text
 
     async def update_account_status(
         self,
