@@ -1,8 +1,26 @@
 # Double-Entry FinTech Ledger API
 
-[![CI](https://github.com/nebolix/fintech-double-entry-ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/nebolix/fintech-double-entry-ledger/actions)
+[![CI](https://github.com/nebolix/fintech-double-entry-ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/nebolix/fintech-double-entry-ledger/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/nebolix/fintech-double-entry-ledger/actions/workflows/codeql.yml/badge.svg)](https://github.com/nebolix/fintech-double-entry-ledger/actions/workflows/codeql.yml)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab?logo=python&logoColor=white)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A production-grade double-entry ledger built with **FastAPI, SQLAlchemy 2.0 (async), PostgreSQL 16, Alembic**.
+> **Status:** Active (`v2.0.0`) · Immutable, multi-tenant double-entry ledger built with **FastAPI, SQLAlchemy 2.0 (async), PostgreSQL 16, Alembic, Redis, and OpenTelemetry**.
+
+Every mutation enforces database-level invariants — no mutable `balance` columns, no floating-point arithmetic, no lost updates, and zero duplicate webhook deliveries under concurrent workers.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  C["Client / Typed Python SDK / UI Console"] --> API["FastAPI API<br/>Rate Limit · Auth · Request-ID · Tenant Context"]
+  API -->|"Primary RW"| PG[("PostgreSQL 16<br/>Append-Only Triggers<br/>Deferred Balance Check<br/>FORCE RLS · Outbox")]
+  API -.->|"Optional RO"| PGR[("Read Replica<br/>READ_DATABASE_URL")]
+  API -.->|"Optional Distributed"| R[("Redis Lua<br/>Rate Limiter")]
+  PG -->|"SELECT ... FOR UPDATE SKIP LOCKED"| W["Outbox Worker<br/>src/worker.py"]
+  W -->|"HMAC-SHA256 + SSRF Guard"| WH["External Webhooks"]
+  API -->|"W3C traceparent / OTLP / Prometheus"| OBS["Observability<br/>Grafana · /metrics"]
+```
 
 ## Guarantees
 
@@ -35,7 +53,13 @@ Design rationale: [ADR 0001](docs/adr/0001-append-only-ledger-over-mutable-balan
 [ADR 0006](docs/adr/0006-fx-conversions-account-lifecycle-and-sdk.md),
 [ADR 0007](docs/adr/0007-enterprise-scale-security-and-multi-tenancy.md).
 
-## Run
+## Engineering Trade-offs & What Broke
+
+- **Deadlocks under opposing concurrent transfers (`40P01`)**: Locking `from_account` then `to_account` deadlocked immediately under concurrent `A → B` and `B → A` traffic. Resolved by sorting account IDs before `SELECT ... FOR UPDATE`, locking entry primary keys first during reversals, and retrying serialization/deadlock SQLSTATEs (`40001`/`40P01`) cleanly ([ADR 0002](docs/adr/0002-pessimistic-locking-and-idempotency.md)).
+- **Mutable balance drift vs. O(N) ledger scans**: Storing a mutable `balance` column invites silent drift when a service bypasses a code path, while summing the entire history grows linearly. Resolved with immutable `balance_checkpoints` (`latest_checkpoint + delta`) so balance reads stay fast without sacrificing append-only auditability ([ADR 0004](docs/adr/0004-holds-checkpoints-and-observability.md)).
+- **Webhook SSRF & spreadsheet formula injection**: Outbound webhook URLs can target cloud metadata endpoints (`169.254.169.254`) or loopback services, and exported CSV descriptions can execute formulas in Excel/Sheets. Both registration and dispatch validate resolved IPs with redirects disabled, and `/statement.csv` neutralizes leading `= + - @` characters ([ADR 0007](docs/adr/0007-enterprise-scale-security-and-multi-tenancy.md)).
+
+## Quickstart (< 30s)
 
 ```bash
 docker compose up --build        # API on http://localhost:8000 (/docs & Ledger Console at /ui)
@@ -50,7 +74,7 @@ Background outbox worker and independent reconciliation audit:
 
 ```bash
 python -m src.worker              # drains pending outbox events (also runs via docker compose)
-python scripts/reconcile.py       # verifies 5 core DB invariants (exits 0 when healthy)
+python scripts/reconcile.py       # verifies 6 core DB invariants (exits 0 when healthy)
 ```
 
 ## API
@@ -170,11 +194,15 @@ python scripts/benchmark.py --accounts 10 --transfers 200 --concurrency 20
 (exactly 10 succeed), 10 captures racing 10 voids on one hold (exactly 1 settles), and
 5 concurrent `SKIP LOCKED` outbox workers over 10 events (zero duplicate deliveries).
 
+## Security & Supply Chain
+
+See [SECURITY.md](SECURITY.md) for vulnerability reporting and security architecture. CI workflows use least-privilege `permissions`, commit-SHA-pinned GitHub Actions, weekly Dependabot updates, CodeQL analysis, OpenSSF Scorecard, and a reproducible [DevContainer](.devcontainer/devcontainer.json).
+
 ## Layout
 
 `src/api` routes, `src/services` business logic, `src/models` schema + DB triggers,
-`src/core` config/DB/observability, `alembic/` migrations, `scripts/` benchmark,
-`docs/adr` decisions.
+`src/core` config/DB/observability, `alembic/` migrations, `deploy/` K8s + Grafana,
+`scripts/` benchmark & reconcile, `docs/adr` decisions.
 
 ## Release History
 
