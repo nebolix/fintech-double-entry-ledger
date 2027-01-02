@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0](https://github.com/nebolix/fintech-double-entry-ledger/compare/v2.0.0...v2.1.0) (2027-01-02)
+
+
+### Features
+
+* **devx:** add devcontainer and release-please config ([9f901b9](https://github.com/nebolix/fintech-double-entry-ledger/commit/9f901b99a1c5e3da397bc17c24bc6c17db3809e7))
+
+
+### Documentation
+
+* add Mermaid architecture diagram, social preview, and trade-offs ([48bd347](https://github.com/nebolix/fintech-double-entry-ledger/commit/48bd3476af814c8dc49e865418f3c487fed281c6))
+
 ## [2.0.0] - 2026-12-28
 
 ### Added
